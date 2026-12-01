@@ -141,11 +141,9 @@ Biology* 84(72). Docs: https://planktos.readthedocs.io
   and `master` is merged into `vtk` afterwards. **One exception, by the user's
   decision** *(2026-11-25)*: `periodic_time` (fluid and moving-mesh data covering one
   cycle repeat indefinitely), because research needs it within the month.
-  **Next: issue #76** *(as of 2026-11-25; the remaining v1.1.1 work, before tagging)*.
-  In 3D, the static slider has the same concave-fold back-off gap that bug 4 fixed in
-  2D. A slide ending just short of a shared edge can leave the agent on the solid side
-  of the adjacent triangle, which breaks the no-penetration invariant. It is not in the
-  bug report, which covers 2D only.
+  **Next: tag `v1.1.1`, then merge `master` into `vtk`** *(as of 2026-12-01)*. The
+  planned fixes are in, the last being issue #76 (the 3D static slider's back-off at
+  concave folds and corners, which is not in the bug report).
 - **`vtk`** — *(as of 2026-11-14)* **the development branch. You are usually here.**
   Its work: **move 3D plotting from matplotlib to vtk**, through PyVista (already a
   required dependency), unlocking 3D visualization
