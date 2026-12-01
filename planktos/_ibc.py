@@ -9,6 +9,7 @@ Email: cstric12@utk.edu
 '''
 
 import functools
+import itertools
 import numpy as np
 from scipy import integrate, optimize
 from . import _geom
@@ -206,6 +207,135 @@ def _clear_of_mesh(pt, n_cur, mesh, idx, EPS):
     #   the largest cosine, adj_u.c_u.
     return _clear_of_joint(pt, n_cur, V, c_u, adj_u[np.argmax(adj_u @ c_u)],
                            EPS)
+
+
+def _clear_of_mesh_3D(pt, n_cur, mesh, idx, EPS):
+    '''Back a point on 3D mesh triangle idx off by EPS, clear of the faces
+    that meet it at its nearest vertex or edge.
+
+    pt lies on mesh[idx], and n_cur is the triangle's unit normal toward the
+    agent. Returns the point nearest pt + EPS*n_cur that is at least EPS from
+    the plane of mesh[idx] and from the plane of every triangle that closes off
+    the agent's side at that vertex or edge. Where the joint is so sharp that
+    this point is more than 1000*EPS from it, returns the point 1000*EPS from
+    the joint in the same direction, which is on the agent's side of every one
+    of those planes but nearer than EPS to them.
+    '''
+
+    # Every distance below is measured from a plane through one common point V
+    #   on the joint, as n.(y - V) with n the plane's unit normal pointing
+    #   toward the agent. A common V is what lets the sharp-joint cap scale the
+    #   answer toward V without carrying it across any of the planes.
+    reach = 1000*EPS
+    Q = mesh[idx]
+
+    # The joint is a vertex of this triangle when pt is within reach of one.
+    #   Every triangle meeting there can then come within EPS of the agent,
+    #   including those that share only the vertex with this one.
+    vdist = np.linalg.norm(Q - pt, axis=1)
+    j = np.argmin(vdist)
+    if vdist[j] <= reach:
+        V = Q[j]
+        at_V = np.isclose(np.linalg.norm(mesh - V, axis=-1), 0)
+        joined = np.any(at_V, axis=1)
+    # Otherwise it is the nearest edge, and V is the point of the edge nearest
+    #   pt. Only the triangles across that edge are candidates.
+    else:
+        A, AB = Q, Q[[1, 2, 0]] - Q
+        s = np.clip(np.einsum('ij,ij->i', pt - A, AB)
+                    /np.einsum('ij,ij->i', AB, AB), 0, 1)
+        near = A + s[:, None]*AB
+        k = np.argmin(np.linalg.norm(near - pt, axis=1))
+        V = near[k]
+        on_A = np.isclose(np.linalg.norm(mesh - A[k], axis=-1), 0)
+        on_B = np.isclose(np.linalg.norm(mesh - (A[k] + AB[k]), axis=-1), 0)
+        joined = np.any(on_A, axis=1) & np.any(on_B, axis=1)
+    joined[idx] = False
+
+    # Unit directions from V to a triangle's vertices, leaving out a vertex at
+    #   V itself, which has no direction.
+    def directions(tri):
+        d = tri - V
+        d_len = np.linalg.norm(d, axis=1)
+        return d[d_len > EPS]/d_len[d_len > EPS, None]
+
+    # Keep each candidate that closes off the agent's side, with its normal
+    #   pointing toward the agent. Two tests decide it, both with a tolerance
+    #   on unit vectors, so that a triangle meeting this one at a vanishing
+    #   angle counts as coplanar.
+    tol = 1e-9
+    d_cur = directions(Q)
+    normals = [n_cur]
+    for tri in mesh[joined]:
+        n = np.cross(tri[1] - tri[0], tri[2] - tri[1])
+        n_len = np.linalg.norm(n)
+        if not n_len > 0:
+            continue
+        n /= n_len
+        # 1. This triangle must lie on one side of the candidate's plane, and
+        #   that side is the agent's. A candidate whose plane cuts through this
+        #   triangle has no single side facing the agent. A coplanar one adds
+        #   nothing to this triangle's own plane.
+        side = d_cur @ n
+        if np.all(np.abs(side) <= tol) or (side.max() > tol
+                                           and side.min() < -tol):
+            continue
+        if side[np.argmax(np.abs(side))] < 0:
+            n = -n
+        # 2. The candidate must rise onto the agent's side of this triangle's
+        #   plane. One lying wholly behind it is a convex joint: it falls away
+        #   from the agent, which pt + EPS*n_cur already clears by EPS. In 2D
+        #   this is the test adj_u.n_cur >= 0 in _clear_of_mesh.
+        if not np.max(directions(tri) @ n_cur) > tol:
+            continue
+        normals.append(n)
+
+    return _nearest_clear_point(pt + EPS*n_cur, V, np.array(normals), EPS,
+                                reach)
+
+
+def _nearest_clear_point(p, V, normals, EPS, reach):
+    '''The point nearest p that is at least EPS from each plane through V, on
+    the side its unit normal (a row of normals) points to.
+
+    Where that point is farther from V than both reach and p are, it is moved
+    toward V along the line through V, to the larger of those two distances.
+    When no point is EPS from all of the planes, returns p.
+    '''
+
+    gap = EPS - normals @ (p - V)
+    if np.all(gap <= 0):
+        return p
+    # The nearest point lies on some of the planes offset by EPS and beyond the
+    #   rest. In 3D at most three planes fix it, so project p onto every set of
+    #   up to three offset planes and keep the nearest projection that clears
+    #   all of them. There are only as many planes as triangles meeting at the
+    #   joint, so the sets are few.
+    best, best_dist = None, np.inf
+    for size in range(1, min(3, len(normals)) + 1):
+        for S in itertools.combinations(range(len(normals)), size):
+            N = normals[list(S)]
+            G = N @ N.T
+            # Planes too near parallel to meet at a well-defined point.
+            if np.linalg.det(G) < 1e-12:
+                continue
+            y = p + N.T @ np.linalg.solve(G, gap[list(S)])
+            dist = np.linalg.norm(y - p)
+            if dist < best_dist and np.all(normals @ (y - V)
+                                           >= EPS*(1 - 1e-9)):
+                best, best_dist = y, dist
+    if best is None:
+        return p
+    # For a nearly folded joint the point runs far out along it, as EPS over
+    #   the sine of half the fold angle. Every plane passes through V, so
+    #   scaling toward V keeps it on the agent's side of each. The limit is
+    #   never below p's own distance from V, so a point already that far out
+    #   is not pulled back toward the joint.
+    r = np.linalg.norm(best - V)
+    r_max = max(reach, np.linalg.norm(p - V))
+    if r > r_max:
+        best = V + (best - V)*r_max/r
+    return best
 
 
 def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
@@ -712,7 +842,7 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         # Perturb away from the mesh element and return.
         if DIM == 2:
             return _clear_of_mesh(x, Q_norm_u, mesh, idx, EPS)
-        return x + EPS*Q_norm_u
+        return _clear_of_mesh_3D(x, Q_norm_u, mesh, idx, EPS)
         
     ##########                                             ##########
     #####             Test for sliding off the end              #####
@@ -935,13 +1065,14 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
             advances = np.dot(vec, adj_vec_u) > 0
             if (prev_idx is not None and prev_idx == adj_idx) or not advances:
                 # Stay put: back away from the joint into the wedge between the
-                #   two elements. In 2D the agent ends EPS from both lines.
+                #   two elements, ending EPS from both. In 3D that also clears
+                #   any other triangle meeting there when the agent is at a
+                #   vertex.
                 if DIM == 2:
                     return _clear_of_joint(Q_edge, Q_norm_u, Q_edge,
                                            -rank_vec_u, adj_vec_u, EPS)
                 elif DIM == 3:
-                    mid_vec = (adj_vec_u - rank_vec_u)*0.5
-                    return x_edge + EPS*mid_vec
+                    return _clear_of_mesh_3D(x_edge, Q_norm_u, mesh, idx, EPS)
             # Otherwise, slide on adjacent mesh element.
             else:
                 # Terminates: the agent enters the new element at the shared
@@ -1028,7 +1159,7 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         #   past it, which does not count as going past).
         if DIM == 2:
             return _clear_of_mesh(slide_pt, Q_norm_u, mesh, idx, EPS)
-        return slide_pt + EPS*Q_norm_u
+        return _clear_of_mesh_3D(slide_pt, Q_norm_u, mesh, idx, EPS)
 
 
 def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,

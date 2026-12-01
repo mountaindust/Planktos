@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from planktos import _ibc
+
 sys.path.insert(0, str(Path(__file__).parent))
 import _ib_harness as h
 from _ib_harness import POS_ATOL
@@ -199,3 +201,149 @@ def test_gentle_concave_fold_slides_onto_neighbor(slope):
     assert newend[0] > 0.5, "stuck near the valley edge instead of sliding onto the far face"
     # on or above the (finite) right face surface z = slope*x: no penetration
     assert newend[2] >= slope * newend[0] - POS_ATOL, "dropped through the far face"
+
+
+# --------------------------------------------------------------------------- #
+#        backing off EPS clear of every face near a fold (issue #76)          #
+# --------------------------------------------------------------------------- #
+# The 3D counterpart of the 2D joint tests in test_collisions_static.py. An
+# agent the slider leaves near a concave fold must end EPS from *both* faces'
+# planes. Backing off along the struck face's normal alone (or by EPS along the
+# mean of the two in-plane directions) left it under EPS from the neighbor, and
+# on its solid side when the slide ended just short of an acute fold.
+#
+# Coordinates reach 7, so _boundary_eps gives EPS = 1e-6 throughout, and
+# 4.9999995 is 0.5 EPS short of the edge at x = 5.
+
+def _fold(phi_deg):
+    '''A floor (z = 5, x <= 5) and a wall rising from the shared edge x = 5,
+    z = 5 at interior angle phi_deg. Returns the (2,3,3) mesh, a point on the
+    edge, and each face's unit normal pointing into the free wedge.'''
+    phi = np.radians(phi_deg)
+    e0, e1 = [5., 3., 5.], [5., 7., 5.]
+    tip = [5 - 2*np.cos(phi), 5., 5 + 2*np.sin(phi)]
+    mesh = np.array([[e0, e1, [3., 5., 5.]], [e0, e1, tip]])
+    normals = np.array([[0., 0., 1.], [-np.sin(phi), 0., -np.cos(phi)]])
+    return mesh, np.array(e0), normals
+
+
+def _assert_EPS_clear(newend, V, normals, eps):
+    '''newend is at least EPS from each plane through V with the given normals,
+    on the normal's side.'''
+    for k, n in enumerate(normals):
+        d = np.dot(newend - V, n)
+        assert d >= eps*(1 - 1e-6), f'{d/eps:+.4f} EPS from face {k}'
+
+
+@pytest.mark.parametrize('phi, start, end', [
+    (170, [4.9, 5., 5.5], [5.5, 5.2, 1.5]),     # nearly flat
+    (90, [4., 5., 5.5], [5.5, 5.2, 4.6]),
+    (45, [4., 5., 5.5], [5.5, 5.2, 4.6]),
+    (20, [4., 5., 5.2], [5.5, 5.2, 4.6]),       # sharp groove
+])
+def test_stay_put_at_a_concave_fold_backs_off_EPS_from_both_faces(phi, start,
+                                                                  end):
+    '''An agent that slides into a concave fold and cannot advance up the wall
+    stops at the edge, EPS from both faces. Backing off by EPS along the mean
+    of the two in-plane directions left it (EPS/2)*sin(phi) from each.'''
+    mesh, V, normals = _fold(phi)
+    start, end = np.array(start), np.array(end)
+    eps = _ibc._boundary_eps(start, end, mesh)
+
+    newend, dx, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    assert np.hypot(newend[0] - 5, newend[2] - 5) < POS_ATOL, 'not left at the edge'
+    _assert_EPS_clear(newend, V, normals, eps)
+
+
+@pytest.mark.parametrize('phi, start', [(90, [4., 5., 5.5]),
+                                        (45, [4., 5., 5.5]),
+                                        (20, [4., 5., 5.2])])
+def test_slide_ending_just_short_of_a_concave_fold_clears_both_faces(phi,
+                                                                     start):
+    '''A slide ending 0.5 EPS short of a concave fold ends EPS from both faces.
+    It was backed off along the floor's normal alone, which at 45 and 20
+    degrees put it on the solid side of the wall.'''
+    mesh, V, normals = _fold(phi)
+    start, end = np.array(start), np.array([4.9999995, 5., 4.9])
+    eps = _ibc._boundary_eps(start, end, mesh)
+
+    newend, dx, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    _assert_EPS_clear(newend, V, normals, eps)
+
+
+@pytest.mark.parametrize('phi', [90, 45])
+def test_contact_at_the_end_of_the_step_near_a_concave_fold_clears_both(phi):
+    '''A step that reaches the floor 1e-7 before it ends, 0.5 EPS short of a
+    concave fold, ends EPS from both faces. That contact skips the slide and
+    was backed off along the floor's normal alone.'''
+    mesh, V, normals = _fold(phi)
+    contact = np.array([4.9999995, 5., 5.])
+    vec = np.array([0.6, 0.1, -0.5])
+    start, end = contact - (1 - 1e-7)*vec, contact + 1e-7*vec
+    eps = _ibc._boundary_eps(start, end, mesh)
+
+    newend, dx, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    _assert_EPS_clear(newend, V, normals, eps)
+
+
+# A box corner: floor z = 5 and walls x = 5 and y = 5, meeting at C. Near C,
+# three faces are within EPS, which no single fold's construction covers.
+_C = [5., 5., 5.]
+_BOX = np.array([[_C, [5., 1., 5.], [1., 5., 5.]],      # floor
+                 [_C, [5., 1., 5.], [5., 5., 9.]],      # wall x = 5
+                 [_C, [1., 5., 5.], [5., 5., 9.]]])     # wall y = 5
+_BOX_NORMALS = np.array([[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]])
+
+
+@pytest.mark.parametrize('start, end', [
+    ([4., 4.9999995, 5.5], [5.5, 4.9999995, 4.5]),     # stops at the x = 5 edge
+    ([4., 4.5, 5.5], [4.9999995, 4.9999995, 4.5]),     # ends on the floor
+], ids=['stay-put', 'ends-short'])
+def test_slide_ending_at_a_concave_corner_clears_all_three_faces(start, end):
+    '''A slide ending within EPS of a corner where three faces meet ends EPS
+    from all three. Each was backed off from at most two of them.'''
+    start, end = np.array(start), np.array(end)
+    eps = _ibc._boundary_eps(start, end, _BOX)
+
+    newend, dx, idx = h.call_static(start, end, _BOX)
+
+    assert idx == 0
+    assert np.linalg.norm(newend - _C) < POS_ATOL, 'not left at the corner'
+    _assert_EPS_clear(newend, np.array(_C), _BOX_NORMALS, eps)
+
+
+def test_slide_ending_just_short_of_a_convex_fold_backs_off_along_the_normal():
+    '''Near a convex fold the neighbor falls away from the agent, so the slide
+    end is backed off EPS along the struck face's normal and nothing more.'''
+    mesh = np.array([[[5., 3., 5.], [5., 7., 5.], [3., 5., 5.]],    # floor
+                     [[5., 3., 5.], [5., 7., 5.], [7., 5., 3.]]])   # falls away
+    start, end = np.array([4., 5., 5.5]), np.array([4.9999995, 5., 4.9])
+    eps = _ibc._boundary_eps(start, end, mesh)
+
+    newend, dx, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    assert np.allclose(newend, [4.9999995, 5., 5. + eps], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('phi', [90, 45, 20])
+def test_sticky_hit_just_short_of_a_concave_fold_does_not_penetrate(phi):
+    '''A sticky hit 0.5 EPS short of a concave fold ends on the free side of
+    both faces. Sticky backs off along the reversed travel direction, which
+    retraces the path the agent arrived by.'''
+    mesh, V, normals = _fold(phi)
+    contact = np.array([4.9999995, 5., 5.])
+    vec = np.array([0.6, 0.1, -0.1])     # shallower than the 20 degree wall
+    start, end = contact - 0.5*vec, contact + 0.5*vec
+
+    newend, dx, idx = h.call_static(start, end, mesh, 'sticky')
+
+    assert idx == 0
+    for k, n in enumerate(normals):
+        assert np.dot(newend - V, n) > 0, f'on the solid side of face {k}'
