@@ -66,13 +66,30 @@ number and the changelog** — these are easy to forget. Be proactive about it:
 
 ## Docstring and comment style (strict)
 
-**A docstring is a user-facing overview.** It says what the thing does and how to
-use it, briefly. Design reasoning, revision history and implementation detail are
-not user-facing and do not belong there — unless a user genuinely needs them to
-understand what is in front of them (an ODE solver naming the methods it supports;
-`FluidData.get_stored_vorticity` saying it is linear-splining only).
+**A docstring is an overview for the person reading it**, and who that is depends
+on the function. Decide first which kind you are documenting — will the reader
+*call* it, or *study* it?
 
-- **Be brief.** Summary line, then parameters and returns.
+1. **User-facing functions** — the public API (`Swarm.move`, `Environment.record`,
+   the loaders), which run a lot of machinery to do a task a user understands
+   qualitatively. The reader is calling it as a tool, so the docstring says what
+   it does and how to use it, briefly. Design reasoning and implementation detail
+   go in `#` comments — unless a user genuinely needs them to understand what is
+   in front of them (an ODE solver naming the methods it supports;
+   `FluidData.get_stored_vorticity` saying it is linear-splining only).
+2. **Mathematical and private routines** — most of `_geom.py` and `_ibc.py` (e.g.
+   `_geom.seg_intersect_2D_multilinear_poly`), and private helpers deep inside a
+   class. The reader is trying to understand how the computation works, so the
+   docstring states its contract up front: what is computed, with every symbol
+   defined; the assumptions it relies on; and any convention that decides the
+   output (a sign, a branch, a boundary case). The method lives in `#` comments:
+   where it is complicated, a short comment opening the body outlines how the
+   computation proceeds, and the detail of particular lines or blocks goes in
+   comments beside them. Skip the outline when the method is straightforward or
+   plain from the code and its context.
+
+- **Be brief.** Summary line, then parameters and returns. A routine of the second
+  kind puts its contract between the two.
 - **Brevity must not cost specificity.** The short version says *more* concretely
   what the thing does, not less: name it — the dict a record actually is, the
   exception raised, the method that raises it — and give every pronoun a
@@ -87,7 +104,9 @@ understand what is in front of them (an ODE solver naming the methods it support
 - **No bug-fix narrative, no "this used to…"**, and no catalogue of approaches
   tried and discarded.
 - **No implementation considerations** — cost measurements, why a branch is
-  ordered as it is, what a guard protects against.
+  ordered as it is, what a guard protects against. Each of these is about
+  particular lines, so even in a routine of the second kind it goes in a comment
+  at those lines, not in the contract.
 - **No philosophy.** Value judgments about the design belong nowhere in the
   source; state the behavior and stop. `Environment.record`'s `path` entry is the
   standing example: *"overwriting a previous run is never the right default, and
@@ -96,8 +115,10 @@ understand what is in front of them (an ODE solver naming the methods it support
   a non-empty directory redirects to a timestamped sibling, and `.path` says
   where the data went.
 
-**The code under the docstring is where design reasoning goes**, as ordinary `#`
-comments, and it is meant to be read. Still no history there either.
+**The `#` comments in the body carry the reasoning tied to particular lines or
+blocks** — all of the design reasoning for a user-facing function, and the method
+beneath a mathematical or private routine's contract. They are meant to be read.
+Still no history there either.
 
 **Comments say what the code does and how it works — not what it does not do, or
 what would not have worked.** Point a code-level reader at the answer, not at the
@@ -114,7 +135,9 @@ the defect it pins, since that is the test's purpose.
 **Docstrings were swept to this standard during 1.1.0 development** (finished
 2026-10-22) — every module that work added or changed. What the sweep did *not*
 reach: docstrings from 1.0.x that 1.1.0 never touched. Do not add more of what
-the sweep removed.
+the sweep removed. *(As of 2026-12-01:)* the sweep predates the two-kind
+distinction above, so a private routine it trimmed may be short of the contract a
+routine of the second kind now gets.
 
 ## What Planktos is
 
