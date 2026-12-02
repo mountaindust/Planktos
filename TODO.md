@@ -70,6 +70,12 @@ The known pieces:
 
 - The 3D moving-mesh path raises `NotImplementedError`. Static 3D collisions are
   covered (`test_collisions_static_3d.py`, `test_collisions_stl_3d.py`).
+- **Issue #77 — capture radius** (milestone v1.3.0, tentative). A Swarm names
+  capturing mesh elements and a radius r_c, and an agent whose path during a step
+  comes within r_c of one is retired. It shares a milestone with 3D moving boundaries
+  so it is designed for 2D and 3D, static and moving, from the start: plan it together
+  with the 3D moving-mesh path, before that path is written. The issue holds the
+  scope; its first task is an implementation plan.
 - **Moving-mesh FTLE:** `calculate_FTLE` never advances `envir.time`, so it raises
   for a moving mesh. A fix threads integration time into
   `interpolate_temporal_mesh`, forward and reversed.

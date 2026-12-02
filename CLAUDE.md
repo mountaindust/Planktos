@@ -187,7 +187,9 @@ Biology* 84(72). Docs: https://planktos.readthedocs.io
 
 *(As of 2026-11-14.)* **3D moving boundaries come next, after the vtk plotting work**
 (or in its place, if that work is set aside). Do not start them on the `vtk` branch.
-`TODO.md` keeps the known pieces under their own heading. Moving boundaries are
+`TODO.md` keeps the known pieces under their own heading. *(2026-12-02:)* **Issue #77**
+(a capture radius around selected mesh elements, milestone v1.3.0) is to be planned
+together with them, so it covers 2D and 3D from the start. Moving boundaries are
 currently **2D only**.
 
 **3D fluid data sources (terse, for future reference).** The 3D flows come from
