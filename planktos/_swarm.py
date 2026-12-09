@@ -1089,6 +1089,9 @@ class Swarm:
         '''
 
         self._refuse_if_failed()
+        # Before any state changes, so a refused step leaves the time and every
+        #   history as they were.
+        self.envir._check_ibmesh_in_domain()
 
         # One Swarm cannot advance the environment clock while the others
         #   stand still: their histories would fall out of step with

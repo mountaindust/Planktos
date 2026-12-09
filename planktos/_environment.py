@@ -37,6 +37,14 @@ __author__ = "Christopher Strickland"
 __email__ = "cstric12@utk.edu"
 __copyright__ = "Copyright 2017, Christopher Strickland"
 
+
+def _vertex_bounds(mesh):
+    '''Return (lo, hi), the per-axis minimum and maximum over every vertex of
+    an ibmesh, static (M, V, D) or moving (T, M, V, D): two length-D arrays.'''
+    verts = np.asarray(mesh, dtype=np.float64).reshape(-1, mesh.shape[-1])
+    return verts.min(axis=0), verts.max(axis=0)
+
+
 class Environment:
     '''
     Rectangular environment containing fluid info, immersed meshes, and Swarms.
@@ -404,6 +412,9 @@ class Environment:
                                     #  Stays None if mesh is moving.
         self.ibmesh_times = None
         self.ibmesh_period = None
+        # The configuration _check_ibmesh_in_domain last accepted: (the mesh
+        #   array itself, tuple(L), the boundary types), or None.
+        self._ibmesh_checked = None
         if ibmesh_color is None:
             if Lz is None:
                 self.ibmesh_color = 'k'
@@ -2422,6 +2433,9 @@ class Environment:
         #   (N,3,3) and moving (T,N,2,2) -- hence the ellipsis.
         for ii in range(len(self.flow.fluid_domain_LLC)):
             self.ibmesh[...,ii] -= self.flow.fluid_domain_LLC[ii]
+        # The mesh moved in place, so it is the same array object and the
+        #   in-domain check's cache would still accept it.
+        self._ibmesh_checked = None
 
 
     #######################################################################
@@ -2592,6 +2606,73 @@ class Environment:
 
 
 
+    def _check_ibmesh_in_domain(self):
+        '''Raise ValueError unless the immersed mesh lies inside the domain.
+
+        Every vertex of ``self.ibmesh``, in every frame of a moving mesh, must
+        lie in [0, L[d]] on each axis d, within tol[d] = 2**-20 * L[d]. On an
+        axis side whose boundary is periodic, every vertex must also be more
+        than tol[d] from that side. Touching a noflux or zero side, within
+        tol[d], is accepted. Does nothing when there is no mesh, or when the
+        mesh's spatial dimension differs from the domain's.
+
+        Elements are the convex hulls of their vertices, the domain is a box,
+        and interpolate_temporal_mesh is linear in time between frames, so
+        vertices in every frame bound the mesh at every time.
+
+        The result is cached on the mesh array's identity, tuple(L) and the
+        boundary types; code that changes the mesh in place resets
+        ``self._ibmesh_checked``.
+
+        Raises
+        ------
+        ValueError
+            naming the axis, the side and the overshoot, when a vertex lies
+            outside the domain or reaches a periodic boundary
+        '''
+
+        mesh = self.ibmesh
+        if mesh is None:
+            return
+        D = len(self.L)
+        if mesh.shape[-1] != D:
+            return
+        key = (tuple(float(l) for l in self.L),
+               tuple(tuple(self.bndry[d]) for d in range(D)))
+        checked = getattr(self, '_ibmesh_checked', None)
+        if (checked is not None and checked[0] is mesh
+                and checked[1:] == key):
+            return
+
+        lo, hi = _vertex_bounds(mesh)
+        for d in range(D):
+            L_d = float(self.L[d])
+            # Float32 rounding of a coordinate of size L is at most 2**-24*L,
+            #   so a float32 mesh meant to touch a side lands within tol.
+            tol = 2.0**-20 * L_d
+            ax = 'xyz'[d]
+            if lo[d] < -tol:
+                raise ValueError(
+                    "The immersed mesh extends past the domain boundary "
+                    "{} = 0 by {:.6g}. A mesh must lie inside the "
+                    "domain.".format(ax, -lo[d]))
+            if hi[d] > L_d + tol:
+                raise ValueError(
+                    "The immersed mesh extends past the domain boundary "
+                    "{} = {:.6g} by {:.6g}. A mesh must lie inside the "
+                    "domain.".format(ax, L_d, hi[d] - L_d))
+            for side, near, edge, vert in ((0, lo[d] <= tol, 0.0, lo[d]),
+                                           (1, hi[d] >= L_d - tol, L_d, hi[d])):
+                if near and self.bndry[d][side] == 'periodic':
+                    raise ValueError(
+                        "The immersed mesh reaches the periodic boundary "
+                        "{} = {:.6g} (a vertex at {} = {:.6g}). A mesh may touch "
+                        "a noflux or zero boundary but must stay clear of a "
+                        "periodic one.".format(ax, edge, ax, vert))
+
+        self._ibmesh_checked = (mesh,) + key
+
+
     def set_boundary_conditions(self, x_bndry, y_bndry, z_bndry=None):
         '''Check and set the agent boundary conditions, self.bndry.
 
@@ -2743,6 +2824,9 @@ class Environment:
 
         if self.swarms:
             self.swarms[0]._refuse_if_failed()
+        # Before any state changes, so a refused step leaves the time and every
+        #   history as they were.
+        self._check_ibmesh_in_domain()
 
         # Asked once so that every swarm's history append and this
         #   time_history append are gated on one answer.
@@ -3814,6 +3898,8 @@ class Environment:
                 "FTLE does not support moving immersed boundaries (the mesh would "
                 "be frozen at its t0 position during integration). Use a static "
                 "mesh, or compute FTLE on a fluid-only copy of the environment.")
+        # Before the FTLE swarm is created or the time changes.
+        self._check_ibmesh_in_domain()
 
         if grid_dim is None:
             grid_dim = tuple(len(pts) for pts in self.flow.tiled_points)
