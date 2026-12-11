@@ -1584,6 +1584,15 @@ class RunRecorder:
     def __init__(self, envir, path, swarms=None, store=('positions',),
                  chunk_size=100, fluid='vort', quiver_shape=QUIVER_SHAPE,
                  plot_all=None, meta=None, capture_interval=1):
+        # The first move runs this check too, and it may move mesh vertices
+        #   onto a noflux or zero side. Running it here first means the mesh
+        #   digest in _state_at_start already includes that move. A mesh it
+        #   refuses is refused again, uncached, at the first move; recording an
+        #   Environment that does not move stays allowed.
+        try:
+            envir._check_ibmesh_in_domain()
+        except ValueError:
+            pass
         self.envir = envir
         # Given an explicit list, capture exactly those. Given none, capture
         #   whatever the environment holds -- including swarms that join later.

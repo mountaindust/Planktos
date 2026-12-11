@@ -2607,13 +2607,16 @@ class Environment:
 
 
     def _check_ibmesh_in_domain(self):
-        '''Raise ValueError unless the immersed mesh lies inside the domain.
+        '''Raise ValueError unless the immersed mesh lies inside the domain,
+        and move vertices just past a noflux or zero side onto it.
 
         Every vertex of ``self.ibmesh``, in every frame of a moving mesh, must
         lie in [0, L[d]] on each axis d, within tol[d] = 2**-20 * L[d]. On an
         axis side whose boundary is periodic, every vertex must also be more
         than tol[d] from that side. Touching a noflux or zero side, within
-        tol[d], is accepted. Does nothing when there is no mesh, or when the
+        tol[d], is accepted, and a vertex past such a side is then moved onto
+        it, in place: to 0, or to the largest value in the mesh's dtype that
+        is at most L[d]. Does nothing when there is no mesh, or when the
         mesh's spatial dimension differs from the domain's.
 
         Elements are the convex hulls of their vertices, the domain is a box,
@@ -2669,6 +2672,22 @@ class Environment:
                         "{} = {:.6g} (a vertex at {} = {:.6g}). A mesh may touch "
                         "a noflux or zero boundary but must stay clear of a "
                         "periodic one.".format(ax, edge, ax, vert))
+
+        # The checks above leave vertices past a side only on a noflux or zero
+        #   side, by at most tol. Moving them onto it puts the mesh inside the
+        #   closed domain, which Swarm._domain_BC_loop relies on when it
+        #   rebuilds the part of a step past a wall: an agent ending on an
+        #   element, or leaving one, then lies at most EPS past the wall.
+        if np.issubdtype(mesh.dtype, np.floating):
+            for d in range(D):
+                if lo[d] < 0:
+                    np.maximum(mesh[..., d], 0, out=mesh[..., d])
+                if hi[d] > float(self.L[d]):
+                    top = mesh.dtype.type(self.L[d])
+                    if float(top) > float(self.L[d]):
+                        # L[d] rounded up in a float32 mesh
+                        top = np.nextafter(top, mesh.dtype.type(0))
+                    np.minimum(mesh[..., d], top, out=mesh[..., d])
 
         self._ibmesh_checked = (mesh,) + key
 

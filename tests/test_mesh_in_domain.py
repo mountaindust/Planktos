@@ -5,12 +5,17 @@ Swarm.move, Environment.move_swarms and calculate_FTLE. It refuses, with
 ValueError, a mesh with a vertex outside [0, L] on any axis (in any frame of a
 moving mesh), and a mesh with a vertex on or within 2**-20*L of a periodic
 boundary. A mesh may touch a noflux or zero boundary, within the same tolerance,
-which absorbs float32 rounding of a mesh read from an STL file.
+which absorbs float32 rounding of a mesh read from an STL file; a vertex past
+such a boundary is moved onto it, in place, in every frame and in the mesh's
+own dtype. record() runs the check first, so the move is not reported as a
+change to the Environment when recording stops.
 
 The result is cached on the mesh array, L and the boundary types; these tests
 also pin that each of those, and an in-place shift by
 shift_ibmesh_to_match_LLC, makes the check run again.
 '''
+
+import warnings
 
 import numpy as np
 import pytest
@@ -141,6 +146,70 @@ def test_float32_overshoot_of_a_noflux_boundary_is_accepted():
                               [5., 6., L + over]]])
     envir.max_meshpt_dist = 11.0
     _swarm(envir).move(0.1, silent=True)
+
+
+# --------------------------------------------------------------------------- #
+#           a vertex just past a noflux or zero side is moved onto it         #
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize('bndry', ['noflux', 'zero'])
+def test_vertex_just_past_a_noflux_or_zero_side_is_moved_onto_it(bndry):
+    envir = _envir(x_bndry=bndry, y_bndry=bndry)
+    mesh = np.array([[[3.0, -0.5*TOL], [L + 0.5*TOL, 6.0]],
+                     [[3.0, 4.0], [5.0, 4.0]]])
+    _set_static(envir, mesh)
+    _swarm(envir).move(0.1, silent=True)
+    assert envir.ibmesh is mesh
+    np.testing.assert_array_equal(
+        mesh, [[[3.0, 0.0], [L, 6.0]], [[3.0, 4.0], [5.0, 4.0]]])
+
+
+def test_every_frame_of_a_moving_mesh_is_moved_onto_the_side():
+    envir = _envir()
+    seg = _seg(3.0, 2.0, 5.0, 2.0)
+    mesh = np.stack([seg, seg - np.array([0.0, 2.0 + 0.5*TOL])])
+    envir.ibmesh = mesh
+    envir.ibmesh_times = np.array([0.0, 1.0])
+    envir.max_meshpt_dist = 2.0
+    _swarm(envir).move(0.1, silent=True)
+    np.testing.assert_array_equal(mesh[1, 0, :, 1], [0.0, 0.0])
+    np.testing.assert_array_equal(mesh[0], seg)
+
+
+def test_float32_mesh_is_moved_inside_a_side_float32_rounds_up():
+    # float32(0.2) = 0.20000000298 > 0.2: the vertex goes to the float32 just
+    #   below it, the largest float32 that is at most Lz.
+    zeros = np.zeros((5, 5, 5))
+    envir = planktos.Environment(Lx=L, Ly=L, Lz=0.2, x_bndry='noflux',
+                                 y_bndry='noflux', z_bndry='noflux',
+                                 flow=[zeros, zeros.copy(), zeros.copy()])
+    mesh = np.array([[[4., 4., 0.], [6., 4., 0.], [5., 6., 0.2]]],
+                    dtype=np.float32)
+    assert float(mesh[0, 2, 2]) > 0.2
+    envir.ibmesh = mesh
+    envir.max_meshpt_dist = 3.0
+    D = 3
+    s = planktos.Swarm(swarm_size=1, envir=envir,
+                       init=np.array([[5.0, 5.0, 0.1]]), seed=1)
+    s.shared_props['cov'] = np.zeros((D, D))
+    s.move(0.1, silent=True)
+    assert mesh.dtype == np.float32
+    assert float(mesh[0, 2, 2]) <= 0.2
+    assert mesh[0, 2, 2] == np.nextafter(np.float32(0.2), np.float32(0))
+
+
+def test_recording_does_not_report_the_moved_vertex_as_a_change(tmp_path):
+    # record() runs the check before it digests the mesh, so stop() finds the
+    #   mesh it started with.
+    envir = _envir()
+    _set_static(envir, _seg(3.0, -0.5*TOL, 5.0, 4.0))
+    s = _swarm(envir)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with envir.record(tmp_path / 'run', fluid=None):
+            s.move(0.1, silent=True)
+    assert not any('Environment changed' in str(w.message) for w in caught)
+    assert envir.ibmesh[0, 0, 1] == 0.0
 
 
 # --------------------------------------------------------------------------- #

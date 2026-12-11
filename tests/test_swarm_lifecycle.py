@@ -765,6 +765,17 @@ def test_collisions_do_not_read_the_position_history(ib_collisions):
     assert (control[-1, :, 0] < 5.0 + 1e-12).all(), 'an agent got through the wall'
 
 
+def test_a_step_without_collisions_clears_the_last_steps_contacts():
+    # ib_collision_idx describes the most recent step. A step taken with
+    #   ib_collisions=None checks no mesh, so it reports no contact; it used to
+    #   leave the previous step's element indices in place.
+    envir, swrm = _wall_swarm()
+    swrm.move(0.5, silent=True)
+    assert (swrm.ib_collision_idx >= 0).all(), 'the wall was not reached'
+    swrm.move(0.5, ib_collisions=None, silent=True)
+    np.testing.assert_array_equal(swrm.ib_collision_idx, -1)
+
+
 def test_prev_positions_is_the_history_entry_while_capture_is_every_step():
     # At capture_interval=1 the two are the same object. This is the invariant
     # that catches one append site being gated by the capture schedule and the

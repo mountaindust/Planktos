@@ -1700,6 +1700,19 @@ class Swarm:
             intersection.
         '''
 
+        # The step's free displacement w = P1 - P0, the motion the agent model
+        #   proposed before any collision. The domain pass rebuilds the part of
+        #   a step past a domain edge from it.
+        w = np.asarray(ma.getdata(self.positions - self._prev_positions)).copy()
+        # The IB data shared by all agents this step, computed by the IB pass
+        #   and reused by the domain pass's checks.
+        shared = None
+        # Every step opens a fresh record of contacts for the agents still in
+        #   the domain, whether or not this step checks the mesh.
+        #   _apply_ib_result writes an element index only over -1, so
+        #   ib_collision_idx keeps the first element struck in the step.
+        self.ib_collision_idx[~ma.getmaskarray(self.positions[:,0])] = -1
+
         ##### Immersed mesh boundaries go first #####
         if self.envir.ibmesh is not None and ib_collisions is not None:
 
@@ -1715,6 +1728,7 @@ class Swarm:
             if len(active) > 0:
                 # Precompute the shared mesh data ONCE for this time step (for a
                 #   moving mesh this avoids redundant per-agent interpolation).
+                #   The domain pass reuses it.
                 shared = self._precompute_ib_shared(dt, ib_collisions)
                 # Build one small (idx, startpt, endpt) argument per active agent.
                 #   Cast to plain ndarrays so masked arrays are not handed to a
@@ -1739,7 +1753,7 @@ class Swarm:
                     self._apply_ib_result(idx, dt, result)
 
         ##### Environment Boundary Conditions #####
-        self._domain_BC_loop(dt, ib_collisions=ib_collisions)
+        self._domain_BC_loop(dt, ib_collisions, w, shared)
 
 
     #######################################################################
@@ -1747,35 +1761,51 @@ class Swarm:
     #######################################################################
 
 
-    def _IBC_routine(self, idx, dt, startpt, endpt, ib_collisions='sliding'):
-        '''Serial single-agent IB check (used by the domain-boundary recursion).
+    def _IBC_routine(self, idx, startpt, endpt, mode, shared, f0):
+        '''Check one piece of an agent's step against the immersed mesh.
 
-        Delegates to the same precompute/worker/apply helpers used by the
-        (optionally parallelized) per-agent loop in apply_boundary_conditions, so
-        this path stays numerically identical to that loop.
+        A piece is the part of a step after a domain-boundary crossing: the
+        agent travels startpt -> endpt during [t + f0*dt, t + dt], where t is
+        the step's start time and 0 <= f0 <= 1. The check uses the same worker
+        as the IB pass in apply_boundary_conditions. A static mesh is checked as
+        it is. A moving mesh is checked as moving linearly over the piece from
+        (1-f0)*start_mesh + f0*end_mesh to end_mesh, which is the step's own
+        linear motion between the two meshes restricted to the piece's window.
+        The step's max_meshpt_dist and max_mov bound any sub-window and are
+        kept.
 
         Parameters
         ----------
         idx : int
-            Agent index
-        dt : float
-            Length of time step
-        startpt : tuple
-            Agent starting point
-        endpt : tuple
-            Agent ending point
-        ib_collisions : {None, 'sliding' (default), 'sticky'}
-            Type of interaction with immersed boundaries. If None, turn off all 
-            interaction with immersed boundaries. In sliding collisions, 
-            conduct recursive vector projection until the length of the original 
-            vector is exhausted. In sticky collisions, just return the point of 
-            intersection.
+            agent index
+        startpt, endpt : length-D ndarray
+            the piece's start and end points
+        mode : {'sliding', 'sticky'}
+            the collision type for this piece
+        shared : tuple
+            the step's data from _precompute_ib_shared: ('static', mesh,
+            max_meshpt_dist, ib_collisions) or ('moving', start_mesh, end_mesh,
+            max_meshpt_dist, max_mov, ib_collisions)
+        f0 : float
+            the fraction of the step elapsed when the piece starts
+
+        Returns
+        -------
+        tuple (new_loc, dx, mesh_idx)
+            the worker's result, unapplied: dx is None when the piece made no
+            contact
         '''
 
-        shared = self._precompute_ib_shared(dt, ib_collisions)
-        worker = _ibc.make_ib_worker(shared)
-        _, result = worker((idx, startpt, endpt))
-        self._apply_ib_result(idx, dt, result)
+        if shared[0] == 'static':
+            piece = ('static', shared[1], shared[2], mode)
+        else:
+            _, start_mesh, end_mesh, max_meshpt_dist, max_mov, _ = shared
+            piece = ('moving', (1-f0)*start_mesh + f0*end_mesh, end_mesh,
+                     max_meshpt_dist, max_mov, mode)
+        worker = _ibc.make_ib_worker(piece)
+        _, result = worker((idx, np.asarray(startpt, dtype=float),
+                            np.asarray(endpt, dtype=float)))
+        return result
 
 
     def _precompute_ib_shared(self, dt, ib_collisions):
@@ -1827,47 +1857,141 @@ class Swarm:
 
 
     def _apply_ib_result(self, idx, dt, result):
-        '''Apply one agent's IB collision result to swarm state.
+        '''Apply the result of one agent's IB check to swarm state.
+
+        The agent moves to new_loc. On a contact (dx not None), its velocity
+        becomes dx/dt and its acceleration the change in velocity over dt, and
+        ib_collision_idx[idx] is set to mesh_idx if it is still -1.
+        apply_boundary_conditions resets ib_collision_idx to -1 for every agent
+        in the domain at the start of each step, so after the domain pass's
+        piece checks the entry is the first element the agent struck in the
+        step.
 
         Parameters
         ----------
         idx : int
-            Agent index
+            agent index
         dt : float
-            Length of time step
+            length of the time step
         result : tuple (new_loc, dx, mesh_idx)
-            Output of apply_internal_static_BC / apply_internal_moving_BC. dx is
-            None if the agent did not collide with the mesh during this step.
+            from the worker of _ibc.make_ib_worker, which calls
+            apply_internal_static_BC or apply_internal_moving_BC: dx is None
+            when the check made no contact
         '''
         new_loc, dx, mesh_idx = result
         self.positions[idx] = new_loc
         if dx is not None:
             self.accelerations[idx] = (dx/dt - self.velocities[idx])/dt
             self.velocities[idx] = dx/dt
-            self.ib_collision_idx[idx] = mesh_idx
-        else:
-            self.ib_collision_idx[idx] = -1
+            if self.ib_collision_idx[idx] == -1:
+                self.ib_collision_idx[idx] = mesh_idx
 
 
-    def _domain_BC_loop(self, dt, ib_collisions, idx_array=None):
-        '''Loop over domain boundaries enforcing boundary conditions. Only 
-        agents in idx_array will be checked, or all unmasked agents if idx_array 
-        is not given. dt is necessary for moving immersed boundaries.
+    def _fraction_past_edge(self, idx, dim, edge, w):
+        '''Return s, the fraction of each agent's step spent past a domain edge.
+
+        For agents idx, whose final positions lie past the plane x[dim] = edge,
+        s = (positions[idx, dim] - edge)/w[idx, dim], where w is the step's free
+        displacement; s is 0 where w[idx, dim] is 0, and is clipped to [0, 1].
+
+        s is the true fraction when the agent's last leg was free motion along
+        w at w per step, starting inside the domain. Then the crossing point is
+        positions[idx] - s*w[idx], reached at fraction 1 - s of the step. An
+        earlier mesh contact leaves this intact: the IB pass resolves every
+        contact on the whole unwrapped step before the domain pass runs, both
+        sliders in _ibc carry an agent leaving an element along w at w per
+        step, and an agent that ends on an element is inside the domain,
+        because the mesh is.
+
+        The premise fails only near an element touching a noflux or zero wall
+        (Environment._check_ibmesh_in_domain moves vertices that overshoot such
+        a wall onto it). An agent backed off that element by EPS can end, or
+        leave the element, up to EPS past the wall. s is then not the fraction
+        spent past the edge, and it may be clipped from above 1.
+
+        Parameters
+        ----------
+        idx : (k,) int ndarray
+            agent indices
+        dim : int
+            the axis of the edge
+        edge : float
+            the edge's coordinate on that axis
+        w : (N, D) ndarray
+            the step's free displacement
+
+        Returns
+        -------
+        (k,) ndarray
+        '''
+        past = np.asarray(ma.getdata(self.positions[idx, dim]), dtype=float) - edge
+        wd = w[idx, dim]
+        s = np.zeros(len(idx))
+        moving = wd != 0
+        s[moving] = past[moving]/wd[moving]
+        return np.clip(s, 0.0, 1.0)
+
+
+    def _domain_BC_loop(self, dt, ib_collisions, w, shared, idx_array=None):
+        '''Enforce the domain boundary conditions on agents outside the domain.
+
+        Only agents in idx_array are examined (all agents if None). Each agent
+        outside the domain is handled at the first edge it crossed: where it is
+        outside in more than one dimension, the crossing with the largest s
+        (from _fraction_past_edge), the earliest, is handled. Then:
+
+        - zero: the agent is masked.
+        - noflux: the agent is clamped to the wall, and w[idx, dim] is set to 0,
+          since the agent then moves along the wall. With an immersed mesh, the
+          piece from the wall crossing to the clamped position is checked with
+          sticky collisions, shifted EPS into the domain along the wall's
+          inward normal. On a contact the agent stops at the contact point,
+          moved back onto the wall if the contact left it past the wall;
+          otherwise it stays at the clamped position.
+        - periodic: the agent is wrapped. With an immersed mesh, the piece from
+          the re-entry edge to the wrapped position is checked with
+          ib_collisions.
+
+        A piece is checked over its own time window, starting at fraction
+        f0 = 1 - s of the step (see _IBC_routine). A contact in a piece keeps
+        the first element struck in the step in ib_collision_idx. The routine
+        then recurses on every agent it handled, since a piece's slide can carry
+        an agent across an edge again; each crossing uses up part of a finite
+        step, and the noflux branch leaves the agent inside the domain on the
+        wall's axis, so the recursion ends.
+
+        Parameters
+        ----------
+        dt : float
+            length of the time step
+        ib_collisions : {None, 'sliding', 'sticky'}
+            collision type for periodic pieces; None skips all piece checks
+        w : (N, D) ndarray
+            the step's free displacement, updated in place by noflux clamps
+        shared : tuple or None
+            the step's IB data from _precompute_ib_shared, or None when the
+            IB pass did not run
+        idx_array : (k,) int ndarray, optional
+            the agents to examine
         '''
 
         if idx_array is None:
             idx_array = np.arange(self.N)
+        if len(idx_array) == 0:
+            return
+        L = self.envir.L
+        D = len(L)
 
-        status_BC = np.zeros((len(idx_array),len(self.envir.L)))
+        status_BC = np.zeros((len(idx_array), D))
 
         ##### Mark all domain exits! -1 for left, 1 for right #####
         # skip masked entries
         if np.all(self.positions[idx_array].mask):
             return
-        for dim in range(len(self.envir.L)):
+        for dim in range(D):
             leftrow = np.logical_and(self.positions[idx_array,dim] < 0,
                                     ~self.positions[idx_array,dim].mask)
-            rightrow = np.logical_and(self.positions[idx_array,dim] > self.envir.L[dim],
+            rightrow = np.logical_and(self.positions[idx_array,dim] > L[dim],
                                     ~self.positions[idx_array,dim].mask)
             status_BC[leftrow,dim] = -1
             status_BC[rightrow,dim] = 1
@@ -1875,157 +1999,116 @@ class Swarm:
         ##### In cases where there are multiple exits, find the first #####
         BC_mult_bool = np.sum(np.abs(status_BC), axis=1) > 1
         if np.any(BC_mult_bool):
-            # mark these for recursion
-            mult_idx = idx_array[BC_mult_bool]
-            # figure out which exit crossing occurred first and treat that as the 
-            #   only one. Use the velocity to parameterize the movement.
-            s_array = np.zeros((len(BC_mult_bool),len(self.envir.L)))
-            for dim in range(len(self.envir.L)):
-                # get multiple crossing entries that have crossing in this dim
-                dim_bool = np.logical_and(BC_mult_bool, status_BC[:,dim] != 0) #full length
-                dim_idx = idx_array[dim_bool] #reduced length
-                right_1 = 1*(status_BC[dim_bool,dim] == 1) #reduced length
-                s_array[dim_bool,dim] = (self.positions[dim_idx,dim]-right_1*
-                        self.envir.L[dim])/self.velocities[dim_idx,dim]
-            # for each row in s_array, the dimension with the largest value is
-            #   now the one crossed first.
+            # The crossing with the largest fraction s of the step spent past
+            #   its edge happened first; treat it as the only one this pass.
+            s_array = np.zeros((len(BC_mult_bool), D))
+            for dim in range(D):
+                dim_bool = np.logical_and(BC_mult_bool, status_BC[:,dim] != 0)
+                dim_idx = idx_array[dim_bool]
+                edges = np.where(status_BC[dim_bool,dim] == 1, L[dim], 0.0)
+                past = np.asarray(ma.getdata(self.positions[dim_idx,dim]),
+                                  dtype=float) - edges
+                wd = w[dim_idx, dim]
+                s_dim = np.zeros(len(dim_idx))
+                s_dim[wd != 0] = past[wd != 0]/wd[wd != 0]
+                s_array[dim_bool,dim] = s_dim
             first_dim = np.argmax(s_array[BC_mult_bool,:], axis=1)
             # remove the other crossings from the status_BC array
             status_vals = status_BC[BC_mult_bool, first_dim]
             status_BC[BC_mult_bool,:] = 0
             status_BC[BC_mult_bool, first_dim] = status_vals
-            BC_bool = np.sum(np.abs(status_BC), axis=1) != 0
-            BC_bool_check = np.sum(np.abs(status_BC), axis=1) == 1
-            assert np.all(BC_bool == BC_bool_check), "Some multi crossings left over...?"
-        else:
-            mult_idx = None
-            BC_bool = np.sum(np.abs(status_BC), axis=1) == 1
+        BC_bool = np.sum(np.abs(status_BC), axis=1) == 1
 
         if not np.any(BC_bool):
             return
 
+        has_ib = self.envir.ibmesh is not None and ib_collisions is not None
+        if has_ib and shared is None:
+            shared = self._precompute_ib_shared(dt, ib_collisions)
+
         ##### Now apply BC to the first/only boundary crossing #####
-        for dim, bndry in enumerate(self.envir.bndry):
-            # Check for 3D
-            if dim == 2 and len(self.envir.L) == 2:
-                # Ignore last bndry condition; 2D environment.
-                break
+        for dim in range(D):
+            bndry = self.envir.bndry[dim]
+            for side, sign in ((0, -1), (1, 1)):
+                side_idx = idx_array[np.logical_and(BC_bool,
+                                                    status_BC[:,dim] == sign)]
+                if len(side_idx) == 0:
+                    continue
+                edge = 0.0 if side == 0 else float(L[dim])
 
-            ### Left boundary ###
-            left_bool = np.logical_and(BC_bool, status_BC[:,dim]<0)
-            left_idx = idx_array[left_bool]
-            if len(left_idx) > 0:
-                if bndry[0] == 'zero':
-                    # mask anything that exited on the left.
-                    self.positions[left_idx, :] = ma.masked
-                    self.velocities[left_idx, :] = ma.masked
-                    self.accelerations[left_idx, :] = ma.masked
-                    # no further BC checks are made: masked entries are skipped
-                elif bndry[0] == 'noflux':
-                    # agent slides along flat boundary. pos/vel/accel in dir of 
-                    #   boundary will be zero.
-                    # additional IB crossings are possible, so first find 
-                    #   point of intersection with the boundary to enable this 
-                    #   check.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        s_array = (self.positions[left_idx,dim]-0)/ \
-                            self.velocities[left_idx,dim]
-                        startpts = self.positions[left_idx,:] - (np.tile(s_array, 
-                                   (self.velocities.shape[1],1)).T* 
-                                    self.velocities[left_idx,:])
-                    # now update pos/vel/accel
-                    self.positions[left_idx, dim] = 0
-                    self.velocities[left_idx, dim] = 0
-                    self.accelerations[left_idx, dim] = 0
-                    # now check for IB crossings. However, due to potential 
-                    #   complex interactions with the noflux boundary, enforce 
-                    #   sticky ib collisions in all cases.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        for n, idx in enumerate(left_idx):
+                if bndry[side] == 'zero':
+                    # mask everything that exited here; masked entries are
+                    #   skipped from now on
+                    self.positions[side_idx, :] = ma.masked
+                    self.velocities[side_idx, :] = ma.masked
+                    self.accelerations[side_idx, :] = ma.masked
+
+                elif bndry[side] == 'noflux':
+                    # The agent slides along the flat wall: clamp it there and
+                    #   zero its motion normal to the wall.
+                    if has_ib:
+                        s = self._fraction_past_edge(side_idx, dim, edge, w)
+                        startpts = (np.asarray(ma.getdata(self.positions[side_idx,:]),
+                                               dtype=float)
+                                    - s[:,None]*w[side_idx,:])
+                    self.positions[side_idx, dim] = edge
+                    self.velocities[side_idx, dim] = 0
+                    self.accelerations[side_idx, dim] = 0
+                    w[side_idx, dim] = 0
+                    if has_ib:
+                        # The piece from the wall crossing to the clamped
+                        #   position lies in the wall plane, where an element
+                        #   touching the wall has an edge; the intersection
+                        #   routines are degenerate for a path coplanar with an
+                        #   element's edge. So check it EPS inside the domain,
+                        #   with sticky collisions.
+                        inward = -sign
+                        for n, idx in enumerate(side_idx):
                             startpt = startpts[n]
-                            endpt = self.positions[idx,:].copy()
-                            self._IBC_routine(idx, dt, startpt, endpt, 'sticky')
-                    # further domain crossings remain possible
-                elif bndry[0] == 'periodic':
-                    # wrap everything exiting on the left to the right
-                    self.positions[left_idx, dim] =\
-                        np.mod(self.positions[left_idx, dim],self.envir.L[dim])
-                    # check for IB crossings. first, get the point of re-entry
-                    #   using the velocity.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        s_array = (self.positions[left_idx,dim]-
-                            self.envir.L[dim])/self.velocities[left_idx,dim]
-                        for n, idx in enumerate(left_idx):
-                            startpt = self.positions[idx,:] - \
-                                s_array[n]*self.velocities[idx,:]
-                            endpt = self.positions[idx,:].copy()
-                            self._IBC_routine(idx, dt, startpt, endpt, ib_collisions)
-                    # further domain crossings are possible. if this happens, 
-                    #   velocity should be the same as original velocity b/c 
-                    #   immersed boundaries do not intersect with domain bndry,
-                    #   so agent has slid off with original velocity heading.
+                            endpt = np.asarray(ma.getdata(self.positions[idx,:]),
+                                               dtype=float).copy()
+                            off = np.zeros(D)
+                            off[dim] = inward*_ibc._boundary_eps(startpt, endpt)
+                            result = self._IBC_routine(idx, startpt + off,
+                                                       endpt + off, 'sticky',
+                                                       shared, 1 - s[n])
+                            # With no contact the agent stays clamped on the
+                            #   wall; on one it stops at the contact point,
+                            #   backed off the element by EPS.
+                            if result[1] is not None:
+                                self._apply_ib_result(idx, dt, result)
+                                # Near an element's foot on the wall, the
+                                #   back-off can point out through the wall.
+                                #   The agent goes back onto the wall, so it
+                                #   ends this branch inside on this axis.
+                                if sign*(self.positions[idx, dim] - edge) > 0:
+                                    self.positions[idx, dim] = edge
+
+                elif bndry[side] == 'periodic':
+                    self.positions[side_idx, dim] = \
+                        np.mod(self.positions[side_idx, dim], L[dim])
+                    if has_ib:
+                        # The agent re-enters through the opposite edge; check
+                        #   the piece from there to its wrapped position.
+                        entry = float(L[dim]) if side == 0 else 0.0
+                        s = self._fraction_past_edge(side_idx, dim, entry, w)
+                        for n, idx in enumerate(side_idx):
+                            endpt = np.asarray(ma.getdata(self.positions[idx,:]),
+                                               dtype=float).copy()
+                            startpt = endpt - s[n]*w[idx]
+                            result = self._IBC_routine(idx, startpt, endpt,
+                                                       ib_collisions, shared,
+                                                       1 - s[n])
+                            self._apply_ib_result(idx, dt, result)
+
                 else:
                     raise NameError
 
-            ### Right boundary ###
-            right_bool = np.logical_and(BC_bool, status_BC[:,dim]>0)
-            right_idx = idx_array[right_bool]
-            if len(right_idx) > 0:
-                if bndry[1] == 'zero':
-                    # mask everything exiting on the right
-                    self.positions[right_idx, :] = ma.masked
-                    self.velocities[right_idx, :] = ma.masked
-                    self.accelerations[right_idx, :] = ma.masked
-                    # no further BC checks are made: masked entries are skipped
-                elif bndry[1] == 'noflux':
-                    # agent slides along flat boundary. pos/vel/accel in dir of 
-                    #   boundary is zero.
-                    # additional IB crossings are possible, so first find 
-                    #   point of intersection with the boundary to enable this 
-                    #   check.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        s_array = (self.positions[right_idx,dim]-
-                                   self.envir.L[dim])/self.velocities[right_idx,dim]
-                        startpts = self.positions[right_idx,:] - (np.tile(s_array, 
-                                   (self.velocities.shape[1],1)).T* 
-                                    self.velocities[right_idx,:])
-                    # now update pos/vel/accel
-                    self.positions[right_idx, dim] = self.envir.L[dim]
-                    self.velocities[right_idx, dim] = 0
-                    self.accelerations[right_idx, dim] = 0
-                    # now check for IB crossings. However, due to potential 
-                    #   complex interactions with the noflux boundary, enforce 
-                    #   sticky ib collisions in all cases.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        for n, idx in enumerate(right_idx):
-                            startpt = startpts[n]
-                            endpt = self.positions[idx,:].copy()
-                            self._IBC_routine(idx, dt, startpt, endpt, 'sticky')
-                    # further domain crossings remain possible
-                elif bndry[1] == 'periodic':
-                    # wrap everything exiting on the right to the left
-                    self.positions[right_idx, dim] =\
-                        np.mod(self.positions[right_idx, dim],self.envir.L[dim])
-                    # check for IB crossings. first, get the point of re-entry
-                    #   using the velocity.
-                    if self.envir.ibmesh is not None and ib_collisions is not None:
-                        s_array = (self.positions[right_idx,dim]-0)/ \
-                            self.velocities[right_idx,dim]
-                        for n, idx in enumerate(right_idx):
-                            startpt = self.positions[idx,:] - \
-                                s_array[n]*self.velocities[idx,:]
-                            endpt = self.positions[idx,:].copy()
-                            self._IBC_routine(idx, dt, startpt, endpt, ib_collisions)
-                    # further domain crossings are possible. if this happens, 
-                    #   velocity should be the same as original velocity b/c 
-                    #   immersed boundaries do not intersect with domain bndry,
-                    #   so agent has slid off with original velocity heading.
-                else:
-                    raise NameError
-
-        ##### All BC applied to first exit. Conduct recursion if necessary #####
-        if mult_idx is not None:
-            self._domain_BC_loop(dt, ib_collisions, idx_array=mult_idx)
+        ##### Re-examine every agent handled in this pass #####
+        # A piece's slide, or a crossing in a second dimension, can leave an
+        #   agent outside the domain again.
+        self._domain_BC_loop(dt, ib_collisions, w, shared,
+                             idx_array=idx_array[BC_bool])
 
 
     #######################################################################
