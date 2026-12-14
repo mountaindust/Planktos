@@ -7,6 +7,8 @@
 - Bug fix: sliding on a moving mesh could stop at a joint it should pass, then later cross the boundary.
 - Bug fix: an agent stopped at or near a concave joint, in 2D or 3D, could end too close to, or past, an adjacent wall.
 - Bug fix: an agent starting or ending a step on a moving boundary could pass straight through it.
+- Bug fix: Swarm.move records the end-of-step velocity of an ode in Euler_brownian_motion; inertial and ode_gen trajectories change.
+- Bug fix: calculate_FTLE integrates to exactly T, shortening the last step when T - t0 is not a multiple of dt.
 - other minor bug fixes
 
 1.1.0

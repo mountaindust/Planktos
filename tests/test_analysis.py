@@ -243,6 +243,80 @@ def test_FTLE_with_user_swarm_leaves_it_unaltered(store_prop_history):
 
 
 # --------------------------------------------------------------------------- #
+#                     the steps of the FTLE integration                       #
+# --------------------------------------------------------------------------- #
+# Both integration loops step through _environment._step_times. They counted
+# time by adding dt repeatedly, and ten additions of 0.05 come to
+# 0.49999999999999994 < 0.5: the supplied-Swarm loop then took an eleventh full
+# step and integrated to t = 0.55, and the RK45 loop took an eleventh step of
+# length 5.6e-17.
+
+@pytest.mark.parametrize('t0,T,dt,n', [
+    (0, 0.5, 0.05, 10),      # ratio 9.999999999999998
+    (0, 0.3, 0.1, 3),        # ratio 2.9999999999999996
+    (0, 1.0, 0.01, 100),
+    (0.2, 0.7, 0.05, 10),
+    (0, 0.5, 0.3, 2),        # not a multiple: the last step is 0.2
+    (0, 0.01, 0.3, 1),       # one short step
+])
+def test_step_times_end_exactly_at_T(t0, T, dt, n):
+    from planktos._environment import _step_times
+    times = _step_times(t0, T, dt)
+    assert len(times) == n + 1
+    assert times[0] == t0 and times[-1] == T
+    steps = np.diff(times)
+    assert np.allclose(steps[:-1], dt, rtol=1e-12, atol=0)
+    assert 0 < steps[-1] <= dt*(1 + 1e-12)
+
+
+class _StepRecordingSwarm(_AdvectSwarm):
+    def apply_agent_model(self, dt):
+        self.steps_taken.append(dt)
+        return super().apply_agent_model(dt)
+
+
+@pytest.mark.parametrize('T,dt,steps', [
+    (0.5, 0.05, [0.05]*10),
+    (0.5, 0.3, [0.3, 0.2]),
+])
+def test_FTLE_with_user_swarm_integrates_to_T(T, dt, steps):
+    x = np.linspace(0, 10, 11)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+    envir = planktos.Environment(Lx=10, Ly=10, flow=[0.1*Y, np.zeros_like(Y)])
+    swrm = _StepRecordingSwarm(swarm_size=4, envir=envir, seed=1)
+    swrm.steps_taken = []
+    _, time_list, last_time = envir.calculate_FTLE(grid_dim=(8, 8), T=T, dt=dt,
+                                                   swrm=swrm)
+    assert np.allclose(swrm.steps_taken, steps, rtol=1e-12, atol=0)
+    assert time_list[-1] == T
+    assert np.max(last_time) == T
+
+
+def test_FTLE_tracer_steps_have_no_negligible_last_step(monkeypatch):
+    calls = []
+    rk45 = motion.RK45
+
+    def recording_RK45(fun, t0, y0, tf, **kwargs):
+        calls.append((t0, tf))
+        return rk45(fun, t0, y0, tf, **kwargs)
+
+    monkeypatch.setattr(motion, 'RK45', recording_RK45)
+    x = np.linspace(0, 10, 11)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+    envir = planktos.Environment(Lx=10, Ly=10, flow=[0.1*Y, np.zeros_like(Y)])
+    swrm, _, _ = envir.calculate_FTLE(grid_dim=(8, 8), T=0.5, dt=0.05)
+    assert len(calls) == 10
+    assert calls[-1][1] == 0.5
+    assert np.allclose(np.diff(np.array(calls), axis=1), 0.05, rtol=1e-12, atol=0)
+    # The working Swarm's velocity is the displacement over the last step:
+    #   in the shear u = (0.1 y, 0), where y does not change, exactly u.
+    live = ~np.ma.getmaskarray(swrm.positions[:, 0])
+    y = np.asarray(swrm.positions)[live, 1]
+    assert np.allclose(np.asarray(swrm.velocities)[live, 0], 0.1*y, rtol=1e-9, atol=1e-12)
+    assert np.allclose(np.asarray(swrm.velocities)[live, 1], 0, rtol=0, atol=1e-12)
+
+
+# --------------------------------------------------------------------------- #
 #                          backward-time FTLE                                  #
 # --------------------------------------------------------------------------- #
 # Backward FTLE is the forward integration of the reversed flow; FTLE_largest

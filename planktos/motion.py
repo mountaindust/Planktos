@@ -222,26 +222,54 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
                 "mu must have shape N_agents x N_dim or 2*N_agents x N_dim"
         stoc_mu = mu
 
+    # Swarm.move records the end velocity of the Taylor step taken below,
+    #   handed over in swarm._model_end_velocity, when the whole swarm is
+    #   stepped. A first-order step (no ode, and mu without acceleration rows)
+    #   leaves end_vel None, and move records the displacement over dt.
+    whole_swarm = positions is None
+    end_vel = None
+    # The part of end_vel that is drift added to dx/dt rather than the ODE's
+    #   own velocity state, (N, D), or None when there is no ODE.
+    end_drift = None
+
     ##### Take Euler step in deterministic part, possibly with Taylor series #####
     if ode is not None:
         assert callable(ode), "ode must be a callable function with signature ode(t,x)."
         # assume that ode returns a vector of shape 2NxD
         if positions is None:
-            ode_mu = ode(swarm.envir.time, ma.concatenate((swarm.positions,swarm.velocities)))
+            # swarm.velocities is the velocity recorded at the end of the last
+            #   step. Where that was this function's end_vel, it includes the
+            #   drift added to dx/dt on that step, which Swarm keeps as
+            #   _velocity_drift; the ODE's velocity state is the rest.
+            vel_state = swarm.velocities
+            prev_drift = getattr(swarm, '_velocity_drift', None)
+            if prev_drift is not None and prev_drift.shape == vel_state.shape:
+                vel_state = vel_state - prev_drift
+            ode_mu = ode(swarm.envir.time, ma.concatenate((swarm.positions,vel_state)))
         else:
             assert velocities is not None, "Velocities must be specified with ode"
             ode_mu = ode(swarm.envir.time, ma.concatenate((positions,velocities)))
         if stoc_mu.ndim == 1 or stoc_mu.shape[0] == n_agents:
             ode_mu[:n_agents] += stoc_mu
+            vel_drift = stoc_mu
         else:
             ode_mu += stoc_mu
+            vel_drift = stoc_mu[:n_agents]
         # Take Euler step with Taylor series
         mu = dt*ode_mu[:n_agents] + (dt**2)/2*ode_mu[n_agents:]
+        # The step is the quadratic x0 + t*f + t**2/2*a over [0, dt], with
+        #   f = ode_mu[:N] and a = ode_mu[N:]. Its derivative at t = dt is the
+        #   end velocity. For a model with dx/dt equal to its velocity state v,
+        #   this is v + drift + dt*a.
+        end_vel = ode_mu[:n_agents] + dt*ode_mu[n_agents:]
+        end_drift = np.array(np.broadcast_to(ma.getdata(vel_drift),
+                                             (n_agents, n_dim)), dtype=float)
     else:
         if stoc_mu.ndim == 1 or stoc_mu.shape[0] == n_agents:
             mu = dt*stoc_mu
         else:
             mu = dt*stoc_mu[:n_agents] + (dt**2)/2*stoc_mu[n_agents:]
+            end_vel = stoc_mu[:n_agents] + dt*stoc_mu[n_agents:]
 
     # mu is now a differentiated 1D array of length n_dim or an array of shape 
     #   n_agents x n_dim. We dropped any acceleration terms (no longer needed).
@@ -265,11 +293,11 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
                 positions = swarm.positions
             if not np.isclose(cov.trace(),0):
                 # mu already multiplied by dt
-                return positions + mu +\
+                new_positions = positions + mu +\
                     swarm.rndState.multivariate_normal(np.zeros(n_dim), cov, n_agents)
             else:
                 # mu already multiplied by dt
-                return positions + mu
+                new_positions = positions + mu
         else: # vector of cov matrices
             if positions is not None:
                 assert cov.shape[0] == n_agents, "sigma length must match positions length"
@@ -286,14 +314,14 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
                         swarm.rndState.multivariate_normal(np.zeros(n_dim), cov[ii,:])
                 else:
                     move[ii,:] = this_mu
-            return positions + move
+            new_positions = positions + move
     else:
         # passed in sigma
         if positions is None:
             positions = swarm.positions
         if sigma.ndim == 2: # Single sigma for all agents
             # mu already multiplied by dt
-            return positions + mu +\
+            new_positions = positions + mu +\
                 sigma @ swarm.rndState.multivariate_normal(np.zeros(n_dim), dt*np.eye(n_dim))
         else: # Different sigma for each agent
             move = np.zeros_like(positions)
@@ -304,7 +332,15 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
                     this_mu = mu
                 move[ii,:] = this_mu +\
                     sigma[ii,...] @ swarm.rndState.multivariate_normal(np.zeros(n_dim), dt*np.eye(n_dim))
-            return positions + move
+            new_positions = positions + move
+
+    # Swarm._step_end_velocity uses end_vel only if apply_agent_model returns
+    #   this same array object, so the end velocity and the positions it was
+    #   computed with cannot come apart. A step of some agents (positions
+    #   given) is part of a custom model and hands nothing over.
+    if whole_swarm and end_vel is not None:
+        swarm._model_end_velocity = (new_positions, end_vel, end_drift)
+    return new_positions
 
 
 #############################################################################

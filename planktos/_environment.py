@@ -45,6 +45,26 @@ def _vertex_bounds(mesh):
     return verts.min(axis=0), verts.max(axis=0)
 
 
+def _step_times(t0, T, dt):
+    '''The times t_0 = t0 < t_1 < ... < t_n = T that end the steps of
+    calculate_FTLE's integration loops, as a list of floats.
+
+    t_k = t0 + k*dt for 0 < k < n, and t_n = T exactly, so every step has
+    length dt except the last, whose length T - t_(n-1) lies in (0, dt]. The
+    step count n is ceil((T - t0)/dt), except that a ratio (T - t0)/dt within
+    a relative 1e-9 of an integer counts as that integer, so roundoff in the
+    ratio neither adds a step of negligible length nor drops a step. Assumes
+    T > t0 and dt > 0.
+    '''
+    ratio = (T - t0)/dt
+    n = int(round(ratio))
+    if n < 1 or abs(ratio - n) > 1e-9*ratio:
+        n = int(np.ceil(ratio))
+    # Each time is computed from t0 directly, not by adding dt repeatedly,
+    #   so roundoff does not accumulate over the steps.
+    return [t0 + k*dt for k in range(n)] + [T]
+
+
 class Environment:
     '''
     Rectangular environment containing fluid info, immersed meshes, and Swarms.
@@ -3830,8 +3850,10 @@ class Environment:
             FTLE is wanted and agents are leaving the domain.
         dt : float, default=0.001
             if solving ode or tracer particles, this is the time step for 
-            checking boundary conditions. If passing in a Swarm object, 
+            checking boundary conditions. If passing in a Swarm object,
             this argument represents the length of the Euler time steps.
+            When T - t0 is not a multiple of dt, the last step is shortened
+            to end at T.
         ode_gen : function handle, optional
             functional handle for an ode generator that takes
             in a Swarm object and returns an ode function handle with
@@ -3854,8 +3876,8 @@ class Environment:
             Swarm object with user-defined movement rules as
             specified by the apply_agent_model method. This allows for arbitrary
             FTLE calculations through subclassing and overriding this method.
-            Steps of length dt will be taken until the integration length T
-            is reached. The Swarm object itself will not be altered; a shallow
+            Steps of length dt are taken from t0 to T (see dt). The Swarm
+            object itself will not be altered; a shallow
             copy will be created for the purpose of calculating the FTLE on
             a grid.
         backward : bool, default=False
@@ -3950,6 +3972,9 @@ class Environment:
                                         mask=s.positions.mask.copy()) 
             s.accelerations = ma.array(np.zeros((s.positions.shape[0], len(self.L))),
                                         mask=s.positions.mask.copy())
+            # The velocities just set carry no drift (see Swarm.__init__).
+            s._model_end_velocity = None
+            s._velocity_drift = None
             # Re-initialize props based off of the first agent
             new_props = pd.DataFrame()
             for prop in s.props:
@@ -3992,12 +4017,12 @@ class Environment:
 
             # keep a list of all times solved for 
             #   (time history normally stored in Environment class)
-            current_time = t0
-            time_list = [] 
+            time_list = []
+            step_times = _step_times(t0, T, dt)
 
             ### SOLVE ###
-            while current_time < T:
-                new_time = min(current_time + dt,T)
+            for current_time, new_time in zip(step_times[:-1], step_times[1:]):
+                step = new_time - current_time
                 ### TODO: REDO THIS SOLVER!!!!!!!!
                 if ode_gen is None:
                     if not ma.is_masked(s.positions):
@@ -4015,7 +4040,7 @@ class Environment:
                     y_new = motion.RK45(ode_fun, current_time, y, new_time, first_step=t_bound)
                 except Exception as err:
                     print('RK45 solver returned an error at time {} with step_size {}.'.format(
-                          current_time, dt))
+                          current_time, step))
                     raise
 
                 # Save current position to put in the history, and hand the
@@ -4028,6 +4053,9 @@ class Environment:
                 # pull solution into Swarm object's position/velocity attributes
                 if ode_gen is None:
                     s.positions[~ma.getmaskarray(s.positions[:,0]),:] = y_new
+                    # A first-order ODE has no velocity state: record the
+                    #   displacement over the step, as Swarm.move does.
+                    s.velocities[:,:] = (s.positions - old_positions)/step
                 else:
                     N = round(y_new.shape[0]/2)
                     s.positions[~ma.getmaskarray(s.positions[:,0]),:] = y_new[:N,:]
@@ -4038,7 +4066,7 @@ class Environment:
                 s.vel_history.append(old_velocities)
                 # apply boundary conditions
                 old_mask = s.positions.mask.copy()
-                s.apply_boundary_conditions(dt)
+                s.apply_boundary_conditions(step)
                 # copy time to non-masked locations
                 last_time[~ma.getmaskarray(s.positions[:,0])] = new_time
                 
@@ -4059,11 +4087,9 @@ class Environment:
                     print('FTLE solver quit early at time {} after all agents left the domain.'.format(current_time))
                     break
 
-                # pass forward new variables
-                current_time = new_time
-                if current_time == T:
-                    time_list.append(current_time)
-                print('t={}'.format(current_time))
+                if new_time == T:
+                    time_list.append(new_time)
+                print('t={}'.format(new_time))
 
             # DONE SOLVING
 
@@ -4081,7 +4107,8 @@ class Environment:
 
             # This loop advances self.time itself rather than through
             #   _notify_step_complete, so a recording captures none of it.
-            while self.time < T:
+            for new_time in _step_times(t0, T, dt)[1:]:
+                step = new_time - self.time
                 # Save current position to put in the history, and hand the
                 #   same array to the boundary stage below as this step's
                 #   movement start point (see Swarm.__init__).
@@ -4093,7 +4120,9 @@ class Environment:
                     old_props = s.props.copy()
                 
                 # Update positions
-                s.positions[:,:] = s.apply_agent_model(dt)
+                s._model_end_velocity = None
+                new_positions = s.apply_agent_model(step)
+                s.positions[:,:] = new_positions
 
                 # Update history
                 s.pos_history.append(old_positions)
@@ -4102,13 +4131,13 @@ class Environment:
                     s.props_history.append(old_props)
 
                 # Update velocity and acceleration
-                s.velocities[:,:] = (s.positions - old_positions)/dt
-                s.accelerations[:,:] = (s.velocities - old_velocities)/dt
+                s.velocities[:,:] = s._step_end_velocity(new_positions, old_positions, step)
+                s.accelerations[:,:] = (s.velocities - old_velocities)/step
                 # Apply boundary conditions.
-                s.apply_boundary_conditions(dt)
+                s.apply_boundary_conditions(step)
                 # Update time
                 self.time_history.append(self.time)
-                self.time += dt
+                self.time = new_time
                 # copy time to non-masked locations
                 last_time[~ma.getmaskarray(s.positions[:,0])] = self.time
 

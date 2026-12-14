@@ -575,6 +575,17 @@ class Swarm:
         #   agents have not moved, so they start where they were constructed.
         self._prev_positions = self.positions.copy()
 
+        # The model's end velocity for the step in progress, set by
+        #   motion.Euler_brownian_motion as (returned positions, end velocity,
+        #   drift) and consumed by _step_end_velocity. None outside a step.
+        self._model_end_velocity = None
+        # The drift, (N, D), that the recorded velocities include on top of an
+        #   ODE's velocity state: Euler_brownian_motion subtracts it before
+        #   handing self.velocities to the ODE. None when the recorded
+        #   velocities are the state itself, as before the first step.
+        self._velocity_drift = None
+        self._warned_end_velocity = False
+
         # Initialize IB collision detection
         self.ib_collision_idx = np.full(swarm_size, -1) # will be set to mesh index if collision occurs
         self.ib_condition = ib_condition
@@ -897,6 +908,7 @@ class Swarm:
                 self.positions = self.positions[:,:2]
                 self.velocities = self.velocities[:,:2]
                 self.accelerations = self.accelerations[:,:2]
+                self._velocity_drift = None
                 # Update known properties
                 if 'mu' in self.shared_props:
                     self.shared_props['mu'] = self.shared_props['mu'][:2]
@@ -1300,6 +1312,7 @@ class Swarm:
                      else None)
 
         new_positions = None
+        self._model_end_velocity = None
         if not np.all(self.positions.mask):
             # Marks the model as running, for release() to refuse.
             self._proposing = True
@@ -1328,8 +1341,53 @@ class Swarm:
             if self.props_history is not None:
                 self.props_history.append(step['old_props'])
 
-        self.velocities[:,:] = (self.positions - step['old_positions'])/dt
+        self.velocities[:,:] = self._step_end_velocity(
+            step['new_positions'], step['old_positions'], dt)
         self.accelerations[:,:] = (self.velocities - step['old_velocities'])/dt
+
+
+    def _step_end_velocity(self, new_positions, old_positions, dt):
+        '''The velocity at the end of the step apply_agent_model just took,
+        before boundary conditions.
+
+        This is the end velocity motion.Euler_brownian_motion left in
+        self._model_end_velocity when new_positions is the very array it
+        returned (an ode or a 2N-row mu, whole swarm stepped). Otherwise it is
+        (self.positions - old_positions)/dt, with self.positions already set
+        to the step's proposed positions. Consumes _model_end_velocity and
+        sets _velocity_drift to match the velocity returned.
+
+        Parameters
+        ----------
+        new_positions : array or None
+            the array apply_agent_model returned, None if it did not run
+        old_positions : masked array
+            (N, D) positions at the start of the step
+        dt : float
+            the step's length
+
+        Returns
+        -------
+        (N, D) array
+        '''
+
+        record = self._model_end_velocity
+        self._model_end_velocity = None
+        if record is not None:
+            returned, end_vel, drift = record
+            if returned is new_positions:
+                self._velocity_drift = drift
+                return end_vel
+            if not self._warned_end_velocity:
+                self._warned_end_velocity = True
+                warnings.warn(
+                    'apply_agent_model did not return the array '
+                    'Euler_brownian_motion returned, so the end-of-step '
+                    'velocity it computed was discarded and velocities are '
+                    'the displacement over dt. Return that array unchanged '
+                    'to keep the end velocity.', RuntimeWarning)
+        self._velocity_drift = None
+        return (self.positions - old_positions)/dt
 
 
     ##################   retiring and releasing agents   ##################
@@ -1445,6 +1503,9 @@ class Swarm:
             # Built afresh and assigned, since a hardened mask cannot be
             #   unmasked through assignment; __setattr__ hardens the new one.
             setattr(self, name, ma.masked_array(data, mask=mask))
+        # A released agent's velocity is given here, with no drift in it.
+        if self._velocity_drift is not None:
+            self._velocity_drift[rows] = 0
         self.ib_collision_idx[rows] = -1
 
 
