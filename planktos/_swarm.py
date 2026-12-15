@@ -194,6 +194,33 @@ def _settle_steps(envir, steps, dt, keep_state):
             "    swrm.velocities = swrm.vel_history.pop()") from err
 
 
+class _StepContacts:
+    '''The boundaries each agent of a Swarm rests against at the end of the
+    step Swarm.apply_boundary_conditions is settling.
+
+    Attributes
+    ----------
+    mesh : dict
+        mesh[n] is agent n's contacts with immersed mesh elements, a list of
+        (element index, unit normal pointing toward the agent) pairs; an agent
+        with none has no key. Swarm._apply_ib_result replaces the entry each
+        time an IB check places the agent, so it is the last check's.
+    walls : (N, D) int8 ndarray
+        walls[n, dim] is 1 when agent n was clamped to the noflux wall at
+        x[dim] = 0 this step, -1 for the wall at x[dim] = L[dim], and 0
+        otherwise: the sign of the wall's inward normal, which is the unit
+        vector along dim.
+    stuck : (N,) bool ndarray
+        True where a sticky collision stopped the agent, with mesh[n] the one
+        element struck.
+    '''
+
+    def __init__(self, N, D):
+        self.mesh = {}
+        self.walls = np.zeros((N, D), dtype=np.int8)
+        self.stuck = np.zeros(N, dtype=bool)
+
+
 class Swarm:
     '''
     Fundamental Planktos object describing a group of similar agents.
@@ -573,7 +600,11 @@ class Swarm:
         #   then applies boundary conditions -- Swarm.move and the two inlined
         #   loops in Environment.calculate_FTLE. Before the first step the
         #   agents have not moved, so they start where they were constructed.
+        #   _prev_velocities is the velocities at the step's start, from which
+        #   apply_boundary_conditions sets accelerations, and is set by the
+        #   same loops.
         self._prev_positions = self.positions.copy()
+        self._prev_velocities = self.velocities.copy()
 
         # The model's end velocity for the step in progress, set by
         #   motion.Euler_brownian_motion as (returned positions, end velocity,
@@ -1307,6 +1338,7 @@ class Swarm:
         #   point. It reads this rather than pos_history[-1] so that the
         #   physics does not depend on the recording; see __init__.
         self._prev_positions = old_positions
+        self._prev_velocities = old_velocities
         # Copied before the model runs, since apply_agent_model may change props.
         old_props = (self.props.copy() if self.props_history is not None
                      else None)
@@ -1328,7 +1360,8 @@ class Swarm:
 
     def _commit_step(self, step, dt, keep_state):
         '''Stage 2: assign the proposed positions, append the step's starting
-        state to the histories, and difference velocities and accelerations.'''
+        state to the histories, and set velocities to the model's end
+        velocity. apply_boundary_conditions sets accelerations.'''
 
         if step['new_positions'] is not None:
             # The hardened mask keeps agents that have left out of the domain,
@@ -1343,7 +1376,6 @@ class Swarm:
 
         self.velocities[:,:] = self._step_end_velocity(
             step['new_positions'], step['old_positions'], dt)
-        self.accelerations[:,:] = (self.velocities - step['old_velocities'])/dt
 
 
     def _step_end_velocity(self, new_positions, old_positions, dt):
@@ -1744,15 +1776,21 @@ class Swarm:
         For noflux boundary conditions such sliding projections are really simple 
         (since the domain is just a box), so we just do them directly/manually
         instead of folding them into the far more complex, recursive algorithm 
-        used for internal mesh structures. Periodic boundary conditions will 
+        used for internal mesh structures. Periodic boundary conditions will
         recursively check for immersed boundary crossings after each crossing
         of the domain boundary.
-        
+
+        Then it sets velocities and accelerations. An agent resting against an
+        immersed boundary or a noflux wall at the end of the step keeps its
+        velocity's tangential part and loses the part pressing into the
+        boundary, measured relative to a moving boundary; one stopped by a
+        sticky collision takes the boundary's velocity. accelerations is the
+        change in velocities over the step, divided by dt, for every agent.
+
         Parameters
         ----------
         dt : float
-            Length of current time step. Necessary for updating velocity and 
-            acceleration as a result of an IB collision.
+            Length of current time step.
         ib_collisions : {None, 'sliding' (default), 'sticky'}
             Type of interaction with immersed boundaries. If None, turn off all 
             interaction with immersed boundaries. In sliding collisions, 
@@ -1765,6 +1803,12 @@ class Swarm:
         #   proposed before any collision. The domain pass rebuilds the part of
         #   a step past a domain edge from it.
         w = np.asarray(ma.getdata(self.positions - self._prev_positions)).copy()
+        # The model's velocity at the end of the step, v*, which the loop that
+        #   moved the agents left in self.velocities. The boundaries the agents
+        #   rest against at the end of the step modify it (see
+        #   _settle_velocities).
+        v_star = np.asarray(ma.getdata(self.velocities), dtype=float).copy()
+        record = _StepContacts(self.N, len(self.envir.L))
         # The IB data shared by all agents this step, computed by the IB pass
         #   and reused by the domain pass's checks.
         shared = None
@@ -1777,14 +1821,8 @@ class Swarm:
         ##### Immersed mesh boundaries go first #####
         if self.envir.ibmesh is not None and ib_collisions is not None:
 
-            # if all agents are masked (exited the domain), skip all IB checks
-            if np.all(self.positions.mask):
-                return
-            # otherwise, gather the indices of agents still in the domain
-            if np.any(self.positions.mask):
-                active = np.arange(self.N)[~ma.getmaskarray(self.positions[:,0])]
-            else:
-                active = np.arange(self.N)
+            # The agents still in the domain
+            active = np.arange(self.N)[~ma.getmaskarray(self.positions[:,0])]
 
             if len(active) > 0:
                 # Precompute the shared mesh data ONCE for this time step (for a
@@ -1811,10 +1849,13 @@ class Swarm:
                 # Apply results to swarm state in the parent process, keyed on the
                 #   returned idx so correctness does not depend on result order.
                 for idx, result in results:
-                    self._apply_ib_result(idx, dt, result)
+                    self._apply_ib_result(idx, result, record)
 
         ##### Environment Boundary Conditions #####
-        self._domain_BC_loop(dt, ib_collisions, w, shared)
+        self._domain_BC_loop(dt, ib_collisions, w, shared, record)
+
+        ##### Velocity and acceleration at the end of the step #####
+        self._settle_velocities(dt, v_star, record, shared)
 
 
     #######################################################################
@@ -1852,9 +1893,9 @@ class Swarm:
 
         Returns
         -------
-        tuple (new_loc, dx, mesh_idx)
-            the worker's result, unapplied: dx is None when the piece made no
-            contact
+        tuple (new_loc, contact, mesh_idx)
+            the worker's result, unapplied: contact is None when the piece made
+            no contact (see _ibc.apply_internal_static_BC)
         '''
 
         if shared[0] == 'static':
@@ -1917,11 +1958,11 @@ class Swarm:
                     ib_collisions)
 
 
-    def _apply_ib_result(self, idx, dt, result):
+    def _apply_ib_result(self, idx, result, record):
         '''Apply the result of one agent's IB check to swarm state.
 
-        The agent moves to new_loc. On a contact (dx not None), its velocity
-        becomes dx/dt and its acceleration the change in velocity over dt, and
+        The agent moves to new_loc, and its mesh contacts and stuck flag in
+        record become the check's: none when contact is None. On a contact,
         ib_collision_idx[idx] is set to mesh_idx if it is still -1.
         apply_boundary_conditions resets ib_collision_idx to -1 for every agent
         in the domain at the start of each step, so after the domain pass's
@@ -1932,20 +1973,122 @@ class Swarm:
         ----------
         idx : int
             agent index
+        result : tuple (new_loc, contact, mesh_idx)
+            from the worker of _ibc.make_ib_worker, which calls
+            apply_internal_static_BC or apply_internal_moving_BC: contact is
+            None when the check made no contact, and otherwise the pair
+            (mesh contacts at new_loc, stuck)
+        record : _StepContacts
+            the step's contact record
+        '''
+        new_loc, contact, mesh_idx = result
+        self.positions[idx] = new_loc
+        # A slide off an element's end is a contact that leaves none behind.
+        elems, stuck = contact if contact is not None else ([], False)
+        if elems:
+            record.mesh[idx] = elems
+        else:
+            record.mesh.pop(idx, None)
+        record.stuck[idx] = stuck
+        if contact is not None and self.ib_collision_idx[idx] == -1:
+            self.ib_collision_idx[idx] = mesh_idx
+
+
+    def _settle_velocities(self, dt, v_star, record, shared):
+        '''Set velocities and accelerations at the end of the step.
+
+        An agent's velocity is v_star, the model's end velocity, modified by
+        the boundaries it rests against (record):
+
+        - stuck (a sticky collision): the velocity of the boundary at the
+          agent, 0 for a static mesh;
+        - resting against mesh elements or noflux walls: the admissible
+          velocity nearest v_star (_ibc._admissible_velocity), whose normal
+          part relative to each boundary does not point into it;
+        - otherwise v_star.
+
+        A moving element's velocity at the agent is that of the element's
+        point nearest the agent at the end of the step, as the element moves
+        linearly from shared's start mesh to its end mesh over dt; walls and
+        static elements have velocity 0. accelerations is then
+        (velocities - self._prev_velocities)/dt. Masked agents are left
+        masked.
+
+        When velocities include a drift on top of an ODE's velocity state
+        (self._velocity_drift, see motion.Euler_brownian_motion), the state is
+        v_star minus the drift, and the same rule applies to it: an agent in
+        contact gets a state with no part pressing into a boundary, and its
+        drift becomes its new velocity minus that state.
+
+        Parameters
+        ----------
         dt : float
             length of the time step
-        result : tuple (new_loc, dx, mesh_idx)
-            from the worker of _ibc.make_ib_worker, which calls
-            apply_internal_static_BC or apply_internal_moving_BC: dx is None
-            when the check made no contact
+        v_star : (N, D) ndarray
+            the model's end velocity
+        record : _StepContacts
+            the step's contact record
+        shared : tuple or None
+            the step's IB data from _precompute_ib_shared, or None when the IB
+            pass did not run
         '''
-        new_loc, dx, mesh_idx = result
-        self.positions[idx] = new_loc
-        if dx is not None:
-            self.accelerations[idx] = (dx/dt - self.velocities[idx])/dt
-            self.velocities[idx] = dx/dt
-            if self.ib_collision_idx[idx] == -1:
-                self.ib_collision_idx[idx] = mesh_idx
+
+        pos = np.asarray(ma.getdata(self.positions), dtype=float)
+        live = ~ma.getmaskarray(self.positions[:,0])
+        moving_mesh = shared is not None and shared[0] == 'moving'
+        D = v_star.shape[1]
+
+        def element_velocity(i, p):
+            if not moving_mesh:
+                return np.zeros(D)
+            S, E = shared[1][i], shared[2][i]
+            # The point of the end element nearest p, by its fractional
+            #   position s along the element, moves at the velocity
+            #   interpolated between the element's two vertices.
+            dE = E[1] - E[0]
+            s = np.clip(np.dot(p - E[0], dE)/np.dot(dE, dE), 0.0, 1.0)
+            return ((1 - s)*(E[0] - S[0]) + s*(E[1] - S[1]))/dt
+
+        def settle(vel):
+            '''vel, (N, D), modified by the boundaries each agent rests
+            against.'''
+            out = vel.copy()
+            # Agents against walls alone: the walls are static and each lies
+            #   across its own axis, so the admissible set is a product of
+            #   half-lines and the projection clips each component on its own.
+            out[record.walls > 0] = np.maximum(out[record.walls > 0], 0)
+            out[record.walls < 0] = np.minimum(out[record.walls < 0], 0)
+            # Agents against mesh elements, with any walls they also rest on.
+            for n, elems in record.mesh.items():
+                if not live[n]:
+                    continue
+                if record.stuck[n]:
+                    out[n] = element_velocity(elems[0][0], pos[n])
+                    continue
+                dims = np.nonzero(record.walls[n])[0]
+                wall_normals = np.zeros((len(dims), D))
+                wall_normals[np.arange(len(dims)), dims] = record.walls[n, dims]
+                normals = np.vstack([[nrm for _, nrm in elems], wall_normals])
+                speeds = np.vstack([[element_velocity(i, pos[n]) for i, _ in elems],
+                                    np.zeros((len(dims), D))])
+                out[n] = _ibc._admissible_velocity(vel[n], normals, speeds)
+            return out
+
+        v = settle(v_star)
+        drift = self._velocity_drift
+        if drift is not None:
+            # A boundary blocks the agent's motion, drift and ODE state alike.
+            #   Settling the state on its own leaves it nothing pressing into a
+            #   boundary, so a drift that stops does not release a velocity the
+            #   boundary absorbed; the drift takes the remainder.
+            touched = np.any(record.walls != 0, axis=1)
+            touched[list(record.mesh)] = True
+            if np.any(touched):
+                state = settle(v_star - drift)
+                drift[touched] = v[touched] - state[touched]
+
+        self.velocities[:,:] = v
+        self.accelerations[:,:] = (self.velocities - self._prev_velocities)/dt
 
 
     def _fraction_past_edge(self, idx, dim, edge, w):
@@ -1993,7 +2136,8 @@ class Swarm:
         return np.clip(s, 0.0, 1.0)
 
 
-    def _domain_BC_loop(self, dt, ib_collisions, w, shared, idx_array=None):
+    def _domain_BC_loop(self, dt, ib_collisions, w, shared, record,
+                        idx_array=None):
         '''Enforce the domain boundary conditions on agents outside the domain.
 
         Only agents in idx_array are examined (all agents if None). Each agent
@@ -2002,16 +2146,19 @@ class Swarm:
         (from _fraction_past_edge), the earliest, is handled. Then:
 
         - zero: the agent is masked.
-        - noflux: the agent is clamped to the wall, and w[idx, dim] is set to 0,
-          since the agent then moves along the wall. With an immersed mesh, the
-          piece from the wall crossing to the clamped position is checked with
-          sticky collisions, shifted EPS into the domain along the wall's
-          inward normal. On a contact the agent stops at the contact point,
-          moved back onto the wall if the contact left it past the wall;
-          otherwise it stays at the clamped position.
+        - noflux: the agent is clamped to the wall, the wall is added to its
+          wall contacts, and w[idx, dim] is set to 0, since the agent then
+          moves along the wall. With an immersed mesh, the piece from the wall
+          crossing to the clamped position is checked with sticky collisions,
+          shifted EPS into the domain along the wall's inward normal. On a
+          contact the agent stops at the contact point, moved back onto the
+          wall if the contact left it past the wall. It is stuck to the
+          element when ib_collisions is 'sticky', and otherwise rests against
+          the element and the wall. With no contact it stays at the clamped
+          position, its mesh contacts unchanged.
         - periodic: the agent is wrapped. With an immersed mesh, the piece from
           the re-entry edge to the wrapped position is checked with
-          ib_collisions.
+          ib_collisions, and its mesh contacts become the piece's.
 
         A piece is checked over its own time window, starting at fraction
         f0 = 1 - s of the step (see _IBC_routine). A contact in a piece keeps
@@ -2032,6 +2179,8 @@ class Swarm:
         shared : tuple or None
             the step's IB data from _precompute_ib_shared, or None when the
             IB pass did not run
+        record : _StepContacts
+            the step's contact record, updated in place
         idx_array : (k,) int ndarray, optional
             the agents to examine
         '''
@@ -2083,9 +2232,8 @@ class Swarm:
         if not np.any(BC_bool):
             return
 
+        # The IB pass ran for every agent in the domain, so shared is set.
         has_ib = self.envir.ibmesh is not None and ib_collisions is not None
-        if has_ib and shared is None:
-            shared = self._precompute_ib_shared(dt, ib_collisions)
 
         ##### Now apply BC to the first/only boundary crossing #####
         for dim in range(D):
@@ -2105,17 +2253,17 @@ class Swarm:
                     self.accelerations[side_idx, :] = ma.masked
 
                 elif bndry[side] == 'noflux':
-                    # The agent slides along the flat wall: clamp it there and
-                    #   zero its motion normal to the wall.
+                    # The agent slides along the flat wall: clamp it there,
+                    #   where it rests against the wall.
                     if has_ib:
                         s = self._fraction_past_edge(side_idx, dim, edge, w)
                         startpts = (np.asarray(ma.getdata(self.positions[side_idx,:]),
                                                dtype=float)
                                     - s[:,None]*w[side_idx,:])
                     self.positions[side_idx, dim] = edge
-                    self.velocities[side_idx, dim] = 0
-                    self.accelerations[side_idx, dim] = 0
                     w[side_idx, dim] = 0
+                    # The wall's inward normal is -sign along dim.
+                    record.walls[side_idx, dim] = -sign
                     if has_ib:
                         # The piece from the wall crossing to the clamped
                         #   position lies in the wall plane, where an element
@@ -2123,21 +2271,26 @@ class Swarm:
                         #   routines are degenerate for a path coplanar with an
                         #   element's edge. So check it EPS inside the domain,
                         #   with sticky collisions.
-                        inward = -sign
                         for n, idx in enumerate(side_idx):
                             startpt = startpts[n]
                             endpt = np.asarray(ma.getdata(self.positions[idx,:]),
                                                dtype=float).copy()
                             off = np.zeros(D)
-                            off[dim] = inward*_ibc._boundary_eps(startpt, endpt)
+                            off[dim] = -sign*_ibc._boundary_eps(startpt, endpt)
                             result = self._IBC_routine(idx, startpt + off,
                                                        endpt + off, 'sticky',
                                                        shared, 1 - s[n])
                             # With no contact the agent stays clamped on the
                             #   wall; on one it stops at the contact point,
-                            #   backed off the element by EPS.
+                            #   backed off the element by EPS. Under sliding
+                            #   collisions it rests there against the element
+                            #   and the wall rather than sticking to the
+                            #   element.
                             if result[1] is not None:
-                                self._apply_ib_result(idx, dt, result)
+                                if ib_collisions == 'sliding':
+                                    result = (result[0], (result[1][0], False),
+                                              result[2])
+                                self._apply_ib_result(idx, result, record)
                                 # Near an element's foot on the wall, the
                                 #   back-off can point out through the wall.
                                 #   The agent goes back onto the wall, so it
@@ -2160,7 +2313,7 @@ class Swarm:
                             result = self._IBC_routine(idx, startpt, endpt,
                                                        ib_collisions, shared,
                                                        1 - s[n])
-                            self._apply_ib_result(idx, dt, result)
+                            self._apply_ib_result(idx, result, record)
 
                 else:
                     raise NameError
@@ -2168,7 +2321,7 @@ class Swarm:
         ##### Re-examine every agent handled in this pass #####
         # A piece's slide, or a crossing in a second dimension, can leave an
         #   agent outside the domain again.
-        self._domain_BC_loop(dt, ib_collisions, w, shared,
+        self._domain_BC_loop(dt, ib_collisions, w, shared, record,
                              idx_array=idx_array[BC_bool])
 
 

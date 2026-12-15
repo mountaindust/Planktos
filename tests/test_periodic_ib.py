@@ -136,11 +136,10 @@ def _seam_step(init, drift, mesh, times=None, ib='sliding', shift=0.0,
             np.asarray(np.ma.getdata(s.accelerations[0]), float).copy())
 
 
-def _assert_seam_invariant(*args, kinematics=False, **kwargs):
+def _assert_seam_invariant(*args, **kwargs):
     '''Run _seam_step across the seam and shifted by -L/2, assert the two
-    agree in position, mask and ib_collision_idx (and in velocity and
-    acceleration when kinematics is True), and return the shifted run's
-    result.'''
+    agree in position, mask, ib_collision_idx, velocity and acceleration, and
+    return the shifted run's result.'''
     a = _seam_step(*args, **kwargs)
     b = _seam_step(*args, shift=-L/2, **kwargs)
     assert a[2] == b[2], f'mask differs: seam {a[2]}, shifted {b[2]}'
@@ -149,10 +148,8 @@ def _assert_seam_invariant(*args, kinematics=False, **kwargs):
         # The EPS back-off scales with the coordinates, so the two runs differ
         #   by about 1e-5.
         assert np.allclose(a[0], b[0], atol=1e-4), f'seam {a[0]}, shifted {b[0]}'
-        if kinematics:
-            assert np.allclose(a[3], b[3], atol=1e-4), f'velocity {a[3]} vs {b[3]}'
-            assert np.allclose(a[4], b[4], atol=1e-4), \
-                f'acceleration {a[4]} vs {b[4]}'
+        assert np.allclose(a[3], b[3], atol=1e-4), f'velocity {a[3]} vs {b[3]}'
+        assert np.allclose(a[4], b[4], atol=1e-4), f'acceleration {a[4]} vs {b[4]}'
     return b
 
 

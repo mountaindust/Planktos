@@ -62,6 +62,22 @@ def _boundary_eps(*coord_arrays):
     return 10.0**(np.ceil(np.log10(scale)) - 7)
 
 
+def _element_normal(elem, toward):
+    '''Unit normal of a mesh element, on the side that vector toward points to.
+
+    elem is a 2D segment (2, 2) or a 3D triangle (3, 3). The normal n is
+    perpendicular to the segment, or to the triangle's plane, with the sign
+    that makes n.toward >= 0.
+    '''
+    if elem.shape[-1] == 2:
+        d = elem[1] - elem[0]
+        n = np.array([d[1], -d[0]])
+    else:
+        n = np.cross(elem[1] - elem[0], elem[2] - elem[1])
+    n = n/np.linalg.norm(n)
+    return n if np.dot(n, toward) >= 0 else -n
+
+
 def _side_came_from(startpt, vec, t_I, s_I, Q_tI, elem_start, elem_end):
     '''Which side of a moving 2D element an agent struck it from: +1 or -1,
     relative to the normal (Q_tI[1], -Q_tI[0]).
@@ -81,6 +97,26 @@ def _side_came_from(startpt, vec, t_I, s_I, Q_tI, elem_start, elem_end):
     dir_vec = startpt + vec*tm - (elem[0] + s_I*(elem[1] - elem[0]))
     side = np.dot(dir_vec, np.array([Q_tI[1], -Q_tI[0]]))
     return side/abs(side)
+
+
+def _joint_normal(c_u, adj_u):
+    '''Unit normal of the adjacent element at a concave 2D joint, pointing
+    into the wedge where the agent is, or None when the two elements are
+    collinear.
+
+    c_u is the unit vector from the joint's vertex along the current element,
+    and adj_u the unit vector from the vertex along the adjacent element. The
+    normal is c_u less its component along adj_u (one Gram-Schmidt step),
+    normalized. It points into the wedge because c_u runs along the current
+    element, the wedge's other side. Its length before normalizing is
+    sin(theta), theta the angle between the elements; below 1e-9 they count as
+    collinear.
+    '''
+    n_adj = c_u - np.dot(c_u, adj_u)*adj_u
+    n_adj_len = np.linalg.norm(n_adj)
+    if n_adj_len < 1e-9:
+        return None
+    return n_adj/n_adj_len
 
 
 def _clear_of_joint(pt, n_cur, V, c_u, adj_u, EPS):
@@ -117,18 +153,11 @@ def _clear_of_joint(pt, n_cur, V, c_u, adj_u, EPS):
     #   agent, so the agent is in a wedge between the two elements, and p may
     #   be too close to the adjacent element. Checking that needs the adjacent
     #   element's unit normal pointing toward the agent, n_adj.
-    # To get n_adj, take c_u and remove its component along adj_u (one
-    #   Gram-Schmidt step). What is left is perpendicular to the adjacent
-    #   element, with length sin(theta). It points toward the agent because
-    #   c_u runs along the current element, which is the other side of the
-    #   agent's wedge.
-    # When the two elements are collinear (theta = pi), what is left is zero.
-    #   The two elements then lie on one line, and p is EPS from it.
-    n_adj = c_u - np.dot(c_u, adj_u)*adj_u
-    n_adj_len = np.linalg.norm(n_adj)
-    if n_adj_len < 1e-9:
+    # When the two elements are collinear (theta = pi), there is none: they
+    #   lie on one line, and p is EPS from it.
+    n_adj = _joint_normal(c_u, adj_u)
+    if n_adj is None:
         return p
-    n_adj /= n_adj_len
     # Now measure p's distance from the adjacent element's line. It is usually
     #   at least EPS, because pt is usually far enough from V, and then p is
     #   the answer.
@@ -157,13 +186,21 @@ def _clear_of_joint(pt, n_cur, V, c_u, adj_u, EPS):
 
 def _clear_of_mesh(pt, n_cur, mesh, idx, EPS):
     '''Back a point on 2D mesh element idx off by EPS, clear of the joint at
-    its nearer vertex.
+    its nearer vertex, and name the elements the result rests against.
 
     pt lies on mesh[idx], and n_cur is the element's unit normal toward the
     agent. Finds the adjacent element at pt's nearer vertex that closes off the
     agent's side of the joint, and returns _clear_of_joint's point for that
     joint. When no adjacent element there heads toward the agent, returns
     pt + EPS*n_cur.
+
+    Returns
+    -------
+    point : length-2 ndarray
+    contacts : list of (int, length-2 ndarray)
+        (index into mesh, unit normal toward the agent) for mesh[idx], and for
+        the closing adjacent element when the point is within 2*EPS of its
+        line
     '''
 
     # _clear_of_joint needs to know which joint the agent is near: its vertex
@@ -196,8 +233,9 @@ def _clear_of_mesh(pt, n_cur, mesh, idx, EPS):
     #   explains, so keep only those. Also drop any shorter than EPS, which
     #   have no usable direction.
     keep = np.logical_and(adj_len > EPS, adj_vec @ n_cur >= 0)
+    contacts = [(idx, n_cur)]
     if not np.any(keep):
-        return pt + EPS*n_cur
+        return pt + EPS*n_cur, contacts
     adj_u = adj_vec[keep]/adj_len[keep, None]
     # If more than one remains, the one that closes off the agent's side is
     #   the one at the smallest angle to this element. Turning from c_u toward
@@ -205,8 +243,15 @@ def _clear_of_mesh(pt, n_cur, mesh, idx, EPS):
     #   the solid. All the kept elements head into the agent's half-plane,
     #   where the angle from c_u runs from 0 to pi, so the smallest angle is
     #   the largest cosine, adj_u.c_u.
-    return _clear_of_joint(pt, n_cur, V, c_u, adj_u[np.argmax(adj_u @ c_u)],
-                           EPS)
+    closing = np.argmax(adj_u @ c_u)
+    point = _clear_of_joint(pt, n_cur, V, c_u, adj_u[closing], EPS)
+    # The agent rests against the closing element too when the point lies
+    #   within 2*EPS of that element's line, as it does after being backed
+    #   off it.
+    n_adj = _joint_normal(c_u, adj_u[closing])
+    if n_adj is not None and np.dot(n_adj, point - V) <= 2*EPS:
+        contacts.append((int(np.nonzero(has_V)[0][keep][closing]), n_adj))
+    return point, contacts
 
 
 def _clear_of_mesh_3D(pt, n_cur, mesh, idx, EPS):
@@ -220,6 +265,13 @@ def _clear_of_mesh_3D(pt, n_cur, mesh, idx, EPS):
     this point is more than 1000*EPS from it, returns the point 1000*EPS from
     the joint in the same direction, which is on the agent's side of every one
     of those planes but nearer than EPS to them.
+
+    Returns
+    -------
+    point : length-3 ndarray
+    contacts : list of (int, length-3 ndarray)
+        (index into mesh, unit normal toward the agent) for mesh[idx], and for
+        each closing triangle whose plane the point is within 2*EPS of
     '''
 
     # Every distance below is measured from a plane through one common point V
@@ -266,7 +318,10 @@ def _clear_of_mesh_3D(pt, n_cur, mesh, idx, EPS):
     tol = 1e-9
     d_cur = directions(Q)
     normals = [n_cur]
-    for tri in mesh[joined]:
+    # The mesh index of the triangle each normal belongs to
+    owners = [idx]
+    for tri_idx in np.nonzero(joined)[0]:
+        tri = mesh[tri_idx]
         n = np.cross(tri[1] - tri[0], tri[2] - tri[1])
         n_len = np.linalg.norm(n)
         if not n_len > 0:
@@ -289,9 +344,17 @@ def _clear_of_mesh_3D(pt, n_cur, mesh, idx, EPS):
         if not np.max(directions(tri) @ n_cur) > tol:
             continue
         normals.append(n)
+        owners.append(int(tri_idx))
 
-    return _nearest_clear_point(pt + EPS*n_cur, V, np.array(normals), EPS,
-                                reach)
+    point = _nearest_clear_point(pt + EPS*n_cur, V, np.array(normals), EPS,
+                                 reach)
+    # The agent rests against each closing triangle the point was backed off,
+    #   which leaves it EPS from that triangle's plane.
+    contacts = [(idx, n_cur)]
+    for owner, n in zip(owners[1:], normals[1:]):
+        if np.dot(n, point - V) <= 2*EPS:
+            contacts.append((owner, n))
+    return point, contacts
 
 
 def _nearest_clear_point(p, V, normals, EPS, reach):
@@ -338,6 +401,84 @@ def _nearest_clear_point(p, V, normals, EPS, reach):
     return best
 
 
+def _admissible_velocity(v, normals, velocities):
+    '''The admissible velocity nearest v, for an agent in contact with k
+    boundaries.
+
+    Contact c has unit normal n_c, pointing from the boundary toward the
+    agent, and boundary velocity u_c at the contact point. A velocity x is
+    admissible when (x - u_c).n_c >= 0 for every c, so that no contact is
+    penetrated. Returns the admissible x nearest v: the projection of v onto
+    that convex set, which keeps v's tangential part and removes the part
+    pressing into a boundary. With one contact it is
+    v - min(0, (v - u).n)*n. At a 2D corner of two static boundaries it is 0
+    when -v lies between n_1 and n_2, so that v presses into the corner.
+
+    Admissibility is judged to a tolerance of 1e-9 times the largest speed
+    involved. When no velocity is admissible, as when two boundaries close on
+    the agent from opposite sides faster than it can pass between them, the
+    result is the velocity, among those the method below considers, whose
+    smallest (x - u_c).n_c is largest.
+
+    Parameters
+    ----------
+    v : length-D array
+        the velocity to project
+    normals : (k, D) array
+        unit normals n_c
+    velocities : (k, D) array
+        boundary velocities u_c
+
+    Returns
+    -------
+    length-D ndarray
+    '''
+
+    # The projection x satisfies (x - u_c).n_c = 0 for its active contacts
+    #   and is the point of that affine set nearest v. At most D of the active
+    #   normals are linearly independent (D the dimension), and they fix the
+    #   same set, so x is among the candidates: for each subset S of at most D
+    #   contacts (S empty gives v), the point nearest v with
+    #   (x - u_c).n_c = 0 for c in S. The result is the nearest admissible
+    #   candidate.
+    v = np.asarray(v, dtype=float)
+    N = np.atleast_2d(np.asarray(normals, dtype=float))
+    U = np.atleast_2d(np.asarray(velocities, dtype=float))
+    k, D = N.shape
+    if k == 1:
+        return v - min(0.0, np.dot(v - U[0], N[0]))*N[0]
+    # (x - u_c).n_c >= 0 is N x >= b, with b_c = u_c.n_c
+    b = np.einsum('ij,ij->i', U, N)
+    tol = 1e-9*max(np.abs(v).max(), np.abs(U).max(), np.finfo(float).tiny)
+
+    best, best_dist = None, np.inf
+    least_bad, least_bad_slack = v, -np.inf
+    for size in range(min(k, D) + 1):
+        for S in itertools.combinations(range(k), size):
+            S = list(S)
+            if S:
+                # x = v - N_S^T lam, the nearest point to v with N_S x = b_S.
+                #   lstsq gives the minimum-norm lam when N_S's rows are
+                #   dependent; a subset whose equalities contradict each other
+                #   (parallel normals, different boundary speeds) has no such
+                #   point and is skipped.
+                NS = N[S]
+                lam = np.linalg.lstsq(NS @ NS.T, NS @ v - b[S], rcond=None)[0]
+                x = v - NS.T @ lam
+                if np.abs(NS @ x - b[S]).max() > tol:
+                    continue
+            else:
+                x = v
+            slack = (N @ x - b).min()
+            if slack >= -tol:
+                dist = np.linalg.norm(x - v)
+                if dist < best_dist:
+                    best, best_dist = x, dist
+            elif slack > least_bad_slack:
+                least_bad, least_bad_slack = x, slack
+    return best if best is not None else least_bad
+
+
 def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
                              ib_collisions='sliding'):
     '''Apply internal boundaries to a trajectory starting and ending at
@@ -356,16 +497,6 @@ def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
         max distance between two points on a mesh element
         (used to determine how far away from startpt to search for
         mesh elements)
-    old_intersection : list-like of data
-        (for internal use only) records the last intersection in the 
-        recursion to check if we are bouncing back and forth between two 
-        boundaries as a result of a concave angle and the right kind of 
-        trajectory vector.
-    kill : bool
-        (for internal use only) set to True in 3D case if we have previously 
-        slid along the boundary line between two mesh elements. This 
-        prevents such a thing from happening more than once, in case of 
-        pathological cases.
     ib_collisions : {'sliding' (default), 'sticky'}
         Type of interaction with immersed boundaries. In sliding 
         collisions, conduct recursive vector projection until the length of
@@ -376,11 +507,14 @@ def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
     -------
     newendpt : length 2 or 3 array
         new end location for agent trajectory
-    dx : length 2 or 3 array, or None
-        change in position for agent after IB collision - based on first
-        collision point and final location. If no IB collision, None.
+    contact : tuple (contacts, stuck), or None
+        None if there was no IB collision. Otherwise contacts lists the mesh
+        elements the agent rests against at newendpt, as (index into mesh,
+        unit normal pointing toward the agent) pairs, empty when the agent
+        left the boundary; stuck is True for a sticky collision, where
+        contacts is the one element struck.
     idx : int or None
-        index into mesh that yielded the first intersection. If no IB 
+        index into mesh that yielded the first intersection. If no IB
         collision, None.
 
     Acknowledgements
@@ -448,35 +582,44 @@ def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
         elems = [elem for elem in close_mesh]
         # Get new elements
         search_rad = np.linalg.norm(endpt-intersection[0])/2 + max_meshpt_dist
-        # pull all mesh elements with either vertex within a radius of 
+        # pull all mesh elements with either vertex within a radius of
         #   search_rad of the halfway point between intersection and endpt
         midpt = intersection[0] + (endpt-intersection[0])/2
-        close_elems = mesh[np.linalg.norm(mesh-midpt, axis=2).min(axis=1)<search_rad]
-        # take only the elements that are not already in close_mesh and add 
-        #   them to close_mesh
-        new_elems = [x for x in close_elems if not np.any((x == close_mesh).all(axis=(1,2)))]
+        close_bool = np.linalg.norm(mesh-midpt, axis=2).min(axis=1)<search_rad
+        # take only the elements that are not already in close_mesh and add
+        #   them to close_mesh, keeping their indices into mesh
+        new_idx = [i for i in np.nonzero(close_bool)[0]
+                   if not np.any((mesh[i] == close_mesh).all(axis=(1,2)))]
+        new_elems = [mesh[i] for i in new_idx]
         # concatenate. THIS MAINTAINS IDX FROM INTERSECTION OBJECT.
         close_mesh = np.stack(elems+new_elems)
+        # close_idx[i] is the index into mesh of close_mesh[i]
+        close_idx = np.concatenate((mesh_idx, np.array(new_idx, dtype=int)))
 
-        # Project remaining piece of vector onto mesh and repeat processes 
+        # Project remaining piece of vector onto mesh and repeat processes
         #   as necessary until we have a final result.
         try:
-            new_pos = _project_and_slide_static(startpt, endpt, intersection,
-                                                close_mesh, max_meshpt_dist)
+            new_pos, contacts = _project_and_slide_static(
+                startpt, endpt, intersection, close_mesh, max_meshpt_dist)
         except RecursionError as err:
             raise _slide_too_deep(startpt, endpt, close_mesh) from err
-        return new_pos, new_pos - intersection[0], mesh_idx[idx]
-    
+        contacts = [(int(close_idx[i]), n) for i, n in contacts]
+        return new_pos, (contacts, False), mesh_idx[idx]
+
     elif ib_collisions == 'sticky':
         # Return the point of intersection
-        
+
         # small number to perturb off of the actual boundary in order to avoid
         #   roundoff errors that would allow penetration
         # base its magnitude off of the given coordinate points
         EPS = _boundary_eps(startpt, endpt, close_mesh)
 
         back_vec = (startpt-endpt)/np.linalg.norm(endpt-startpt)
-        return intersection[0] + back_vec*EPS, np.zeros((DIM)), mesh_idx[idx]
+        # The agent struck the element moving along endpt - startpt, so it came
+        #   from the side that back_vec points to.
+        n = _element_normal(close_mesh[idx], back_vec)
+        return (intersection[0] + back_vec*EPS,
+                ([(int(mesh_idx[idx]), n)], True), mesh_idx[idx])
 
 
 def _get_eligible_static_mesh_elements(startpt, endpt, mesh, search_rad):
@@ -525,11 +668,14 @@ def apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
     -------
     newendpt : length 2 or 3 array
         new end location for agent trajectory
-    dx : length 2 or 3 array, or None
-        change in position for agent after IB collision - based on first
-        collision point and final location. If no IB collision, None.
+    contact : tuple (contacts, stuck), or None
+        None if there was no IB collision. Otherwise contacts lists the mesh
+        elements the agent rests against at newendpt, as (index into the
+        meshes, unit normal of the element in end_mesh pointing toward the
+        agent) pairs, empty when the agent left the boundary; stuck is True
+        for a sticky collision, where contacts is the one element struck.
     idx : int or None
-        index into mesh that yielded the first intersection. If no IB 
+        index into mesh that yielded the first intersection. If no IB
         collision, None.
     '''
 
@@ -603,8 +749,9 @@ def apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
             # Now, perturb perpendicular from the end position of the element
             perp_vec = np.array([dt_elem[1,1]-dt_elem[0,1],dt_elem[0,0]-dt_elem[1,0]])
             perp_vec *= side_signum/np.linalg.norm(perp_vec)
-            return (_clear_of_mesh(new_pos, perp_vec, close_mesh_end, idx, EPS),
-                    new_pos - x, mesh_idx[idx])
+            point, _ = _clear_of_mesh(new_pos, perp_vec, close_mesh_end, idx, EPS)
+            return (point, ([(int(mesh_idx[idx]), perp_vec)], True),
+                    mesh_idx[idx])
         else:
             raise NotImplementedError("3D moving meshes not currently supported.")
     else:
@@ -616,33 +763,36 @@ def apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
         elems_end = [elem for elem in close_mesh_end]
         # Get new elements
         search_rad = np.linalg.norm(endpt-intersection[0])/2 + max_meshpt_dist + max_mov
-        # pull all mesh elements with either vertex within a radius of 
+        # pull all mesh elements with either vertex within a radius of
         #   search_rad of the halfway point between intersection and endpt
         midpt = intersection[0] + (endpt-intersection[0])/2
         # base selection off of end_mesh positions
         mesh_bool = np.linalg.norm(end_mesh-midpt, axis=2).min(axis=1)<search_rad
-        close_elems_start = start_mesh[mesh_bool]
-        close_elems_end = end_mesh[mesh_bool]
-        # take only the elements that are not already in close_mesh and add 
-        #   them to close_mesh
-        new_elems_start = [x for x in close_elems_start 
-                            if not np.any((x == close_mesh_start).all(axis=(1,2)))]
-        new_elems_end = [x for x in close_elems_end 
-                            if not np.any((x == close_mesh_end).all(axis=(1,2)))]
+        # take only the elements that are not already in close_mesh and add
+        #   them to close_mesh, keeping their indices into the meshes. An
+        #   element is new when it is new at the start of the step, so the
+        #   start and end lists stay aligned.
+        new_idx = [i for i in np.nonzero(mesh_bool)[0]
+                   if not np.any((start_mesh[i] == close_mesh_start).all(axis=(1,2)))]
+        new_elems_start = [start_mesh[i] for i in new_idx]
+        new_elems_end = [end_mesh[i] for i in new_idx]
         # concatenate. THIS MAINTAINS IDX FROM INTERSECTION OBJECT.
         close_mesh_start = np.stack(elems_start+new_elems_start)
         close_mesh_end = np.stack(elems_end+new_elems_end)
-        
+        # close_idx[i] is the index into the meshes of close_mesh_start[i]
+        close_idx = np.concatenate((mesh_idx, np.array(new_idx, dtype=int)))
+
         if DIM == 2:
-            # Project remaining piece of vector onto mesh and repeat processes 
+            # Project remaining piece of vector onto mesh and repeat processes
             #   as necessary until we have a final result.
             try:
-                new_pos = _project_and_slide_moving(startpt, endpt, intersection,
-                                                close_mesh_start, close_mesh_end,
-                                                max_meshpt_dist, max_mov)
+                new_pos, contacts = _project_and_slide_moving(
+                    startpt, endpt, intersection, close_mesh_start,
+                    close_mesh_end, max_meshpt_dist, max_mov)
             except RecursionError as err:
                 raise _slide_too_deep(startpt, endpt, close_mesh_start) from err
-            return new_pos, new_pos - intersection[0], mesh_idx[idx]
+            contacts = [(int(close_idx[i]), n) for i, n in contacts]
+            return new_pos, (contacts, False), mesh_idx[idx]
 
         else:
             raise NotImplementedError("3D moving meshes not currently supported.")
@@ -731,13 +881,18 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         Passed-through here solely in case of recursion with 
         apply_internal_moving_BC.
     prev_idx : int, optional
-        in recursion with adjoining mesh elements, this prevents an infinite 
+        in recursion with adjoining mesh elements, this prevents an infinite
         recursion with, e.g., mesh elements in an acute angle.
 
     Returns
     -------
     newendpt : length 2 or 3 array
         new endpoint for movement after projection
+    contacts : list of (int, ndarray)
+        the elements the agent rests against at newendpt, as (index into mesh,
+        unit normal pointing toward the agent) pairs: the element it ends on,
+        any adjacent element it was backed off at a joint, and none when it
+        leaves the mesh
     '''
 
     # small number to perturb off of the actual boundary in order to avoid
@@ -1069,8 +1224,15 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
                 #   any other triangle meeting there when the agent is at a
                 #   vertex.
                 if DIM == 2:
-                    return _clear_of_joint(Q_edge, Q_norm_u, Q_edge,
-                                           -rank_vec_u, adj_vec_u, EPS)
+                    point = _clear_of_joint(Q_edge, Q_norm_u, Q_edge,
+                                            -rank_vec_u, adj_vec_u, EPS)
+                    # It rests against both elements; collinear ones share
+                    #   the current element's normal.
+                    contacts = [(idx, Q_norm_u)]
+                    n_adj = _joint_normal(-rank_vec_u, adj_vec_u)
+                    if n_adj is not None:
+                        contacts.append((adj_idx, n_adj))
+                    return point, contacts
                 elif DIM == 3:
                     return _clear_of_mesh_3D(x_edge, Q_norm_u, mesh, idx, EPS)
             # Otherwise, slide on adjacent mesh element.
@@ -1126,12 +1288,12 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         #   exact problem forever. Stop the agent at the separation point instead;
         #   it is already displaced EPS along the outward normal, so it ends up
         #   outside the boundary. Spelled "not t_edge > 0" so a NaN stops too.
-        if not t_edge > 0: return newstartpt
+        if not t_edge > 0: return newstartpt, [(idx, Q_norm_u)]
         newendpt = newstartpt + (1-t_edge)*vec
-        # recursion on prev. eligible mesh elements and treating t_edge 
+        # recursion on prev. eligible mesh elements and treating t_edge
         #   as the start time. Only look for intersections with subset
         #   of full eligible mesh.
-        close_mesh, _ = _get_eligible_static_mesh_elements(newstartpt, 
+        close_mesh, _ = _get_eligible_static_mesh_elements(newstartpt,
                                                            newendpt, mesh, 
                                                            max_meshpt_dist*2/3)
         if DIM == 2:
@@ -1142,16 +1304,16 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
             intersection_n = _geom.seg_intersect_3D_triangles(newstartpt, newendpt,
                             close_mesh[:,0,:], close_mesh[:,1,:], close_mesh[:,2,:])
         if intersection_n is None:
-            return newendpt
+            # Left the mesh: the agent rests against nothing.
+            return newendpt, []
         else:
             # Get idx in intersection_n to match full mesh instead of close_mesh
             elem = close_mesh[intersection_n[-1]]
             idx_n = np.argwhere((elem == mesh).all(axis=(1,2)))[0,0]
             intersection_n = (*intersection_n[:-1], idx_n)
-            new_loc = _project_and_slide_static(newstartpt, newendpt,
-                                                        intersection_n, mesh, 
-                                                        max_meshpt_dist)
-        return new_loc
+            return _project_and_slide_static(newstartpt, newendpt,
+                                             intersection_n, mesh,
+                                             max_meshpt_dist)
     else:
         # Ended on mesh element
         # Perturb back toward where the agent came from, clear of the joint at
@@ -1204,6 +1366,13 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
     -------
     newendpt : length 2 array
         new endpoint for movement after projection
+    contacts : list of (int, ndarray)
+        the elements the agent rests against at newendpt, as (index into
+        mesh_start and mesh_end, unit normal pointing toward the agent) pairs:
+        the element it ends on, any adjacent element it was backed off at a
+        joint, and none when it leaves the mesh. Normals are those of the
+        elements in mesh_end, except where a guard stops a slide that cannot
+        advance: there they are the normals at the time it stops.
     '''
 
     # small number to perturb off of the actual boundary in order to avoid
@@ -1291,7 +1460,7 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
         norm_out_u = side_signum*np.array([Q_end[1],-Q_end[0]])
         norm_out_u /= np.linalg.norm(norm_out_u)
         # pull slide_pt back a bit for numerical stability and return
-        return x + EPS*norm_out_u
+        return x + EPS*norm_out_u, [(idx, norm_out_u)]
     
     ##########                                             ##########
     #####             Test for sliding off the end              #####
@@ -1526,8 +1695,15 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
                     Q_end_u *= -1
                 norm_end_u = side_signum*np.array([Q_end[1],-Q_end[0]])
                 norm_end_u /= np.linalg.norm(norm_end_u)
-                return _clear_of_joint(Q_edge(1), norm_end_u, Q_edge(1),
-                                       Q_end_u, adj_vec_end_u, EPS)
+                point = _clear_of_joint(Q_edge(1), norm_end_u, Q_edge(1),
+                                        Q_end_u, adj_vec_end_u, EPS)
+                # It rests against both elements; collinear ones share the
+                #   current element's normal.
+                contacts = [(idx, norm_end_u)]
+                n_adj = _joint_normal(Q_end_u, adj_vec_end_u)
+                if n_adj is not None:
+                    contacts.append((adj_idx, n_adj))
+                return point, contacts
             else:
                 # Terminates for the same reason as the static slider: each
                 #   transfer crosses a whole element. Verified to hold here too
@@ -1563,10 +1739,11 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
         norm_out_u = side_signum*np.array([Qvec(t_rot)[1],-Qvec(t_rot)[0]])
         norm_out_u /= np.linalg.norm(norm_out_u)
         mesh_now = mesh_start*(1-t_rot) + mesh_end*t_rot
-        newstartpt = _clear_of_mesh(proj_to_pt(t_rot), norm_out_u, mesh_now,
-                                    idx, EPS)
+        newstartpt, start_contacts = _clear_of_mesh(proj_to_pt(t_rot),
+                                                    norm_out_u, mesh_now,
+                                                    idx, EPS)
         # Same termination guard as the static slider: see the comment there.
-        if not t_rot > 0: return newstartpt
+        if not t_rot > 0: return newstartpt, start_contacts
         newendpt = newstartpt + (1-t_rot)*vec
         # for debugging
         # print(f'newstartpt = {list(newstartpt)}')
@@ -1575,7 +1752,7 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
         # Slid off the end and encountered nothing.
         newstartpt = Q_edge(t_edge) + EPS*norm_out_u
         # Same termination guard as the static slider: see the comment there.
-        if not t_edge > 0: return newstartpt
+        if not t_edge > 0: return newstartpt, [(idx, norm_out_u)]
         newendpt = newstartpt + (1-t_edge)*vec
         mesh_now = mesh_start*(1-t_edge) + mesh_end*t_edge
         # for debugging
@@ -1601,17 +1778,17 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
                             close_mesh_start[:,0,:], close_mesh_start[:,1,:],
                             close_mesh_end[:,0,:], close_mesh_end[:,1,:])
     if intersection_n is None:
-        return newendpt
+        # Left the mesh: the agent rests against nothing.
+        return newendpt, []
     else:
         # Get idx in intersection_n to match full mesh instead of close_mesh
         elem = close_mesh_start[intersection_n[4]]
         idx_n = np.argwhere((elem == mesh_now).all(axis=(1,2)))[0,0]
         intersection_n = (*intersection_n[:-1], idx_n)
-        new_loc = _project_and_slide_moving(newstartpt, newendpt,
-                                                    intersection_n, mesh_now,
-                                                    mesh_end, max_meshpt_dist,
-                                                    max_mov)
-    return new_loc
+        return _project_and_slide_moving(newstartpt, newendpt,
+                                         intersection_n, mesh_now,
+                                         mesh_end, max_meshpt_dist,
+                                         max_mov)
 
 
 #############################################################################
@@ -1640,7 +1817,7 @@ def _ib_worker_static(arg, mesh, max_meshpt_dist, ib_collisions):
 
     Returns
     -------
-    tuple (idx, (new_loc, dx, mesh_idx))
+    tuple (idx, (new_loc, contact, mesh_idx))
         idx is echoed back so results can be applied independent of ordering.
     '''
     idx, startpt, endpt = arg
@@ -1666,7 +1843,7 @@ def _ib_worker_moving(arg, start_mesh, end_mesh, max_meshpt_dist, max_mov,
 
     Returns
     -------
-    tuple (idx, (new_loc, dx, mesh_idx))
+    tuple (idx, (new_loc, contact, mesh_idx))
     '''
     idx, startpt, endpt = arg
     res = apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
@@ -1690,7 +1867,7 @@ def make_ib_worker(shared):
     -------
     callable
         A functools.partial taking a single (idx, startpt, endpt) argument and
-        returning (idx, (new_loc, dx, mesh_idx)). Picklable for process pools
+        returning (idx, (new_loc, contact, mesh_idx)). Picklable for process pools
         because it wraps a module-level function with picklable bound arguments.
     '''
     tag = shared[0]

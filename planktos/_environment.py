@@ -4049,6 +4049,7 @@ class Environment:
                 old_positions = s.positions.copy()
                 old_velocities = s.velocities.copy()
                 s._prev_positions = old_positions
+                s._prev_velocities = old_velocities
 
                 # pull solution into Swarm object's position/velocity attributes
                 if ode_gen is None:
@@ -4115,6 +4116,7 @@ class Environment:
                 old_positions = s.positions.copy()
                 old_velocities = s.velocities.copy()
                 s._prev_positions = old_positions
+                s._prev_velocities = old_velocities
                 # Conditionally save props to put in the history too
                 if s.props_history is not None:
                     old_props = s.props.copy()
@@ -4130,9 +4132,9 @@ class Environment:
                 if s.props_history is not None:
                     s.props_history.append(old_props)
 
-                # Update velocity and acceleration
+                # The model's end velocity; apply_boundary_conditions
+                #   modifies it at boundaries and sets accelerations.
                 s.velocities[:,:] = s._step_end_velocity(new_positions, old_positions, step)
-                s.accelerations[:,:] = (s.velocities - old_velocities)/step
                 # Apply boundary conditions.
                 s.apply_boundary_conditions(step)
                 # Update time

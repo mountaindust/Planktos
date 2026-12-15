@@ -9,6 +9,8 @@
 - Bug fix: an agent starting or ending a step on a moving boundary could pass straight through it.
 - Bug fix: Swarm.move records the end-of-step velocity of an ode in Euler_brownian_motion; inertial and ode_gen trajectories change.
 - Bug fix: calculate_FTLE integrates to exactly T, shortening the last step when T - t0 is not a multiple of dt.
+- Bug fix: an agent against a boundary now records its end-of-step velocity less any part pressing in; a stuck agent, the boundary's.
+- Bug fix: accelerations is now always the change in velocities over the step, divided by dt.
 - other minor bug fixes
 
 1.1.0

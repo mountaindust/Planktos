@@ -218,6 +218,23 @@ def assert_finite(pt, label='result'):
     assert np.all(np.isfinite(arr)), f"{label} is not finite: {arr}"
 
 
+def assert_acceleration_is_velocity_change(swrm, v_prev, dt):
+    '''After a step of length dt, swrm.accelerations must equal
+    (swrm.velocities - v_prev)/dt for every live agent, where v_prev is a copy
+    of swrm.velocities taken before the step; an agent masked in positions
+    must be masked in velocities and accelerations too.'''
+    gone = np.ma.getmaskarray(swrm.positions)
+    assert np.array_equal(np.ma.getmaskarray(swrm.velocities), gone)
+    assert np.array_equal(np.ma.getmaskarray(swrm.accelerations), gone)
+    live = ~gone[:, 0]
+    v = np.ma.getdata(swrm.velocities)[live]
+    a = np.ma.getdata(swrm.accelerations)[live]
+    expected = (v - np.ma.getdata(v_prev)[live])/dt
+    assert np.allclose(a, expected, rtol=1e-12, atol=1e-12), (
+        f"accelerations differ from (v - v_prev)/dt by up to "
+        f"{np.abs(a - expected).max():.3g}")
+
+
 def assert_displacement_bounded(start, end, newend, rtol=1e-6, atol=POS_ATOL):
     '''Frictionless sliding projects the movement onto the boundary, so the
     resolved displacement can never exceed the attempted one. A result that
