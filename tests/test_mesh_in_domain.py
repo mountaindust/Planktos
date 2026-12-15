@@ -4,11 +4,12 @@ Environment._check_ibmesh_in_domain runs before any state changes in
 Swarm.move, Environment.move_swarms and calculate_FTLE. It refuses, with
 ValueError, a mesh with a vertex outside [0, L] on any axis (in any frame of a
 moving mesh), and a mesh with a vertex on or within 2**-20*L of a periodic
-boundary. A mesh may touch a noflux or zero boundary, within the same tolerance,
-which absorbs float32 rounding of a mesh read from an STL file; a vertex past
-such a boundary is moved onto it, in place, in every frame and in the mesh's
-own dtype. record() runs the check first, so the move is not reported as a
-change to the Environment when recording stops.
+boundary. A mesh may touch a noflux or zero boundary: a vertex within the same
+tolerance of one, on either side, which absorbs float32 rounding of a mesh read
+from an STL file, is moved exactly onto it, in every frame, in place for a
+float64 mesh and in a float64 copy of any other. record() runs the check first,
+so the move is not reported as a change to the Environment when recording
+stops.
 
 The result is cached on the mesh array, L and the boundary types; these tests
 also pin that each of those, and an in-place shift by
@@ -149,7 +150,7 @@ def test_float32_overshoot_of_a_noflux_boundary_is_accepted():
 
 
 # --------------------------------------------------------------------------- #
-#           a vertex just past a noflux or zero side is moved onto it         #
+#        a vertex within roundoff of a noflux or zero side is moved onto it   #
 # --------------------------------------------------------------------------- #
 
 @pytest.mark.parametrize('bndry', ['noflux', 'zero'])
@@ -164,6 +165,17 @@ def test_vertex_just_past_a_noflux_or_zero_side_is_moved_onto_it(bndry):
         mesh, [[[3.0, 0.0], [L, 6.0]], [[3.0, 4.0], [5.0, 4.0]]])
 
 
+@pytest.mark.parametrize('bndry', ['noflux', 'zero'])
+def test_vertex_just_inside_a_noflux_or_zero_side_is_moved_onto_it(bndry):
+    envir = _envir(x_bndry=bndry, y_bndry=bndry)
+    mesh = np.array([[[3.0, TOL], [L - 1e-12, 6.0]],
+                     [[3.0, 2*TOL], [5.0, L - 2*TOL]]])
+    _set_static(envir, mesh)
+    _swarm(envir).move(0.1, silent=True)
+    np.testing.assert_array_equal(
+        mesh, [[[3.0, 0.0], [L, 6.0]], [[3.0, 2*TOL], [5.0, L - 2*TOL]]])
+
+
 def test_every_frame_of_a_moving_mesh_is_moved_onto_the_side():
     envir = _envir()
     seg = _seg(3.0, 2.0, 5.0, 2.0)
@@ -176,9 +188,21 @@ def test_every_frame_of_a_moving_mesh_is_moved_onto_the_side():
     np.testing.assert_array_equal(mesh[0], seg)
 
 
-def test_float32_mesh_is_moved_inside_a_side_float32_rounds_up():
-    # float32(0.2) = 0.20000000298 > 0.2: the vertex goes to the float32 just
-    #   below it, the largest float32 that is at most Lz.
+def test_a_moving_vertex_on_a_side_stays_exactly_on_it_between_frames():
+    # 7.7 is a coordinate for which (1-t)*7.7 + t*7.7 often differs from 7.7.
+    envir = planktos.Environment(Lx=L, Ly=7.7, x_bndry='noflux',
+                                 y_bndry='noflux',
+                                 flow=[np.zeros((5, 5)), np.zeros((5, 5))])
+    seg0 = _seg(3.0, 7.7, 4.0, 6.0)
+    envir.ibmesh = np.stack([seg0, seg0 + [0.5, 0.0]])
+    envir.ibmesh_times = np.array([0.0, 1.0])
+    for t in np.linspace(0, 1, 201):
+        assert envir.interpolate_temporal_mesh(time=t)[0, 0, 1] == 7.7
+
+
+def test_float32_mesh_becomes_float64_exactly_on_a_side():
+    # float32(0.2) = 0.20000000298 > 0.2, and no float32 equals 0.2: the mesh
+    #   is replaced by a float64 copy whose vertex is exactly Lz.
     zeros = np.zeros((5, 5, 5))
     envir = planktos.Environment(Lx=L, Ly=L, Lz=0.2, x_bndry='noflux',
                                  y_bndry='noflux', z_bndry='noflux',
@@ -193,9 +217,8 @@ def test_float32_mesh_is_moved_inside_a_side_float32_rounds_up():
                        init=np.array([[5.0, 5.0, 0.1]]), seed=1)
     s.shared_props['cov'] = np.zeros((D, D))
     s.move(0.1, silent=True)
-    assert mesh.dtype == np.float32
-    assert float(mesh[0, 2, 2]) <= 0.2
-    assert mesh[0, 2, 2] == np.nextafter(np.float32(0.2), np.float32(0))
+    assert envir.ibmesh.dtype == np.float64
+    assert envir.ibmesh[0, 2, 2] == 0.2
 
 
 def test_recording_does_not_report_the_moved_vertex_as_a_change(tmp_path):

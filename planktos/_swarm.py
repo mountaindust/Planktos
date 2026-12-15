@@ -206,10 +206,13 @@ class _StepContacts:
         with none has no key. Swarm._apply_ib_result replaces the entry each
         time an IB check places the agent, so it is the last check's.
     walls : (N, D) int8 ndarray
-        walls[n, dim] is 1 when agent n was clamped to the noflux wall at
-        x[dim] = 0 this step, -1 for the wall at x[dim] = L[dim], and 0
-        otherwise: the sign of the wall's inward normal, which is the unit
-        vector along dim.
+        walls[n, dim] is the sign of the inward normal of a noflux wall that
+        agent n rests against this step: 1 for the wall at x[dim] = 0, -1 for
+        the wall at x[dim] = L[dim], and 0 for neither. An agent rests against
+        a wall when clamped to it, or when a slide stops it where an element
+        meets the wall. Each time a contact moves agent n,
+        Swarm._apply_ib_result keeps the walls it still lies exactly on and
+        adds those the check reports.
     stuck : (N,) bool ndarray
         True where a sticky collision stopped the agent, with mesh[n] the one
         element struck.
@@ -1886,8 +1889,8 @@ class Swarm:
             the collision type for this piece
         shared : tuple
             the step's data from _precompute_ib_shared: ('static', mesh,
-            max_meshpt_dist, ib_collisions) or ('moving', start_mesh, end_mesh,
-            max_meshpt_dist, max_mov, ib_collisions)
+            max_meshpt_dist, ib_collisions, walls) or ('moving', start_mesh,
+            end_mesh, max_meshpt_dist, max_mov, ib_collisions, walls)
         f0 : float
             the fraction of the step elapsed when the piece starts
 
@@ -1899,11 +1902,12 @@ class Swarm:
         '''
 
         if shared[0] == 'static':
-            piece = ('static', shared[1], shared[2], mode)
+            _, mesh, max_meshpt_dist, _, walls = shared
+            piece = ('static', mesh, max_meshpt_dist, mode, walls)
         else:
-            _, start_mesh, end_mesh, max_meshpt_dist, max_mov, _ = shared
-            piece = ('moving', (1-f0)*start_mesh + f0*end_mesh, end_mesh,
-                     max_meshpt_dist, max_mov, mode)
+            _, start_mesh, end_mesh, max_meshpt_dist, max_mov, _, walls = shared
+            piece = ('moving', _geom.mesh_between(start_mesh, end_mesh, f0),
+                     end_mesh, max_meshpt_dist, max_mov, mode, walls)
         worker = _ibc.make_ib_worker(piece)
         _, result = worker((idx, np.asarray(startpt, dtype=float),
                             np.asarray(endpt, dtype=float)))
@@ -1916,7 +1920,8 @@ class Swarm:
         Returns a tuple consumed by _ibc.make_ib_worker. For a static mesh this
         is cheap; for a moving mesh it interpolates the mesh at the start and end
         of the step and computes the max inter-vertex distance and the max vertex
-        displacement once for the whole swarm.
+        displacement once for the whole swarm. walls lists the domain's noflux
+        walls as (dim, coord, inward) tuples (see _ibc._wall_directions).
 
         Parameters
         ----------
@@ -1928,14 +1933,22 @@ class Swarm:
         Returns
         -------
         tuple
-            ('static', mesh, max_meshpt_dist, ib_collisions) or
+            ('static', mesh, max_meshpt_dist, ib_collisions, walls) or
             ('moving', start_mesh, end_mesh, max_meshpt_dist, max_mov,
-            ib_collisions)
+            ib_collisions, walls)
         '''
+        walls = []
+        for dim in range(len(self.envir.L)):
+            low, high = self.envir.bndry[dim]
+            if low == 'noflux':
+                walls.append((dim, 0.0, 1))
+            if high == 'noflux':
+                walls.append((dim, float(self.envir.L[dim]), -1))
+        walls = tuple(walls)
         if self.envir.ibmesh.ndim == 3:
             # static mesh
             return ('static', self.envir.ibmesh, self.envir.max_meshpt_dist,
-                    ib_collisions)
+                    ib_collisions, walls)
         else:
             # moving mesh. first get necessary info about it
             start_mesh = self.envir.interpolate_temporal_mesh()
@@ -1955,7 +1968,7 @@ class Swarm:
                 np.linalg.norm(end_mesh[:,ii,:]-start_mesh[:,ii,:], axis=1)
                 for ii  in range(DIM))).max()
             return ('moving', start_mesh, end_mesh, max_meshpt_dist, max_mov,
-                    ib_collisions)
+                    ib_collisions, walls)
 
 
     def _apply_ib_result(self, idx, result, record):
@@ -1963,6 +1976,8 @@ class Swarm:
 
         The agent moves to new_loc, and its mesh contacts and stuck flag in
         record become the check's: none when contact is None. On a contact,
+        its wall contacts become the walls the check reports and those it
+        still lies exactly on. On a contact,
         ib_collision_idx[idx] is set to mesh_idx if it is still -1.
         apply_boundary_conditions resets ib_collision_idx to -1 for every agent
         in the domain at the start of each step, so after the domain pass's
@@ -1977,7 +1992,8 @@ class Swarm:
             from the worker of _ibc.make_ib_worker, which calls
             apply_internal_static_BC or apply_internal_moving_BC: contact is
             None when the check made no contact, and otherwise the pair
-            (mesh contacts at new_loc, stuck)
+            (mesh contacts at new_loc, stuck), with element index None for a
+            noflux wall
         record : _StepContacts
             the step's contact record
         '''
@@ -1985,6 +2001,22 @@ class Swarm:
         self.positions[idx] = new_loc
         # A slide off an element's end is a contact that leaves none behind.
         elems, stuck = contact if contact is not None else ([], False)
+        # A contact moved the agent. It still rests against each wall it lies
+        #   exactly on, as a clamp leaves it, and against each wall the check
+        #   reports: a slide that stops where an element meets a noflux wall
+        #   gives the wall as index None with its inward normal. With no
+        #   contact the agent is where the piece took it, on any wall it was
+        #   clamped to.
+        if contact is not None:
+            on = record.walls[idx]
+            for dim in np.nonzero(on)[0]:
+                coord = 0.0 if on[dim] > 0 else float(self.envir.L[dim])
+                if self.positions[idx, dim] != coord:
+                    on[dim] = 0
+        for _, n in (e for e in elems if e[0] is None):
+            dim = int(np.argmax(np.abs(n)))
+            record.walls[idx, dim] = np.sign(n[dim])
+        elems = [e for e in elems if e[0] is not None]
         if elems:
             record.mesh[idx] = elems
         else:
@@ -2107,11 +2139,13 @@ class Swarm:
         step, and an agent that ends on an element is inside the domain,
         because the mesh is.
 
-        The premise fails only near an element touching a noflux or zero wall
-        (Environment._check_ibmesh_in_domain moves vertices that overshoot such
-        a wall onto it). An agent backed off that element by EPS can end, or
-        leave the element, up to EPS past the wall. s is then not the fraction
-        spent past the edge, and it may be clipped from above 1.
+        The premise fails only near an element touching a wall
+        (Environment._check_ibmesh_in_domain puts a vertex meant to touch a
+        noflux or zero wall exactly on it). In 3D, and in 2D at a zero wall, an
+        agent backed off that element by EPS can end, or leave the element, up
+        to EPS past the wall; the 2D back-off at a noflux wall clears the wall
+        too. s is then not the fraction spent past the edge, and it may be
+        clipped from above 1.
 
         Parameters
         ----------
@@ -2149,13 +2183,14 @@ class Swarm:
         - noflux: the agent is clamped to the wall, the wall is added to its
           wall contacts, and w[idx, dim] is set to 0, since the agent then
           moves along the wall. With an immersed mesh, the piece from the wall
-          crossing to the clamped position is checked with sticky collisions,
-          shifted EPS into the domain along the wall's inward normal. On a
-          contact the agent stops at the contact point, moved back onto the
-          wall if the contact left it past the wall. It is stuck to the
-          element when ib_collisions is 'sticky', and otherwise rests against
-          the element and the wall. With no contact it stays at the clamped
-          position, its mesh contacts unchanged.
+          crossing to the clamped position is checked shifted EPS into the
+          domain along the wall's inward normal, with ib_collisions in 2D and
+          with sticky collisions in 3D. On a contact the agent goes where the
+          check placed it, with the contacts it reports, moved back onto the
+          wall if that is past the wall. A 3D agent stopped by the sticky
+          check is stuck to the element when ib_collisions is 'sticky', and
+          otherwise rests against the element and the wall. With no contact
+          it stays at the clamped position, its mesh contacts unchanged.
         - periodic: the agent is wrapped. With an immersed mesh, the piece from
           the re-entry edge to the wrapped position is checked with
           ib_collisions, and its mesh contacts become the piece's.
@@ -2173,7 +2208,8 @@ class Swarm:
         dt : float
             length of the time step
         ib_collisions : {None, 'sliding', 'sticky'}
-            collision type for periodic pieces; None skips all piece checks
+            collision type for periodic pieces and for 2D noflux pieces;
+            None skips all piece checks
         w : (N, D) ndarray
             the step's free displacement, updated in place by noflux clamps
         shared : tuple or None
@@ -2269,8 +2305,12 @@ class Swarm:
                         #   position lies in the wall plane, where an element
                         #   touching the wall has an edge; the intersection
                         #   routines are degenerate for a path coplanar with an
-                        #   element's edge. So check it EPS inside the domain,
-                        #   with sticky collisions.
+                        #   element's edge. So check it EPS inside the domain.
+                        #   The 2D sliders treat an element's end on the wall
+                        #   as a joint with it, so a slide stops in the corner
+                        #   there; in 3D the piece is checked with sticky
+                        #   collisions, which stop it at the element.
+                        mode = ib_collisions if D == 2 else 'sticky'
                         for n, idx in enumerate(side_idx):
                             startpt = startpts[n]
                             endpt = np.asarray(ma.getdata(self.positions[idx,:]),
@@ -2278,25 +2318,28 @@ class Swarm:
                             off = np.zeros(D)
                             off[dim] = -sign*_ibc._boundary_eps(startpt, endpt)
                             result = self._IBC_routine(idx, startpt + off,
-                                                       endpt + off, 'sticky',
+                                                       endpt + off, mode,
                                                        shared, 1 - s[n])
                             # With no contact the agent stays clamped on the
-                            #   wall; on one it stops at the contact point,
-                            #   backed off the element by EPS. Under sliding
-                            #   collisions it rests there against the element
-                            #   and the wall rather than sticking to the
-                            #   element.
+                            #   wall; on one it moves as the check placed it.
                             if result[1] is not None:
-                                if ib_collisions == 'sliding':
+                                # A sliding agent stopped by the 3D sticky
+                                #   check rests against the element and the
+                                #   wall rather than sticking to the element.
+                                resting = mode != ib_collisions
+                                if resting:
                                     result = (result[0], (result[1][0], False),
                                               result[2])
                                 self._apply_ib_result(idx, result, record)
-                                # Near an element's foot on the wall, the
+                                if resting:
+                                    record.walls[idx, dim] = -sign
+                                # Near an element's foot on the wall, the 3D
                                 #   back-off can point out through the wall.
                                 #   The agent goes back onto the wall, so it
                                 #   ends this branch inside on this axis.
                                 if sign*(self.positions[idx, dim] - edge) > 0:
                                     self.positions[idx, dim] = edge
+                                    record.walls[idx, dim] = -sign
 
                 elif bndry[side] == 'periodic':
                     self.positions[side_idx, dim] = \

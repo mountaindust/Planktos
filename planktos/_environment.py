@@ -2628,16 +2628,20 @@ class Environment:
 
     def _check_ibmesh_in_domain(self):
         '''Raise ValueError unless the immersed mesh lies inside the domain,
-        and move vertices just past a noflux or zero side onto it.
+        and move vertices within roundoff of a noflux or zero side exactly onto
+        it.
 
         Every vertex of ``self.ibmesh``, in every frame of a moving mesh, must
         lie in [0, L[d]] on each axis d, within tol[d] = 2**-20 * L[d]. On an
         axis side whose boundary is periodic, every vertex must also be more
-        than tol[d] from that side. Touching a noflux or zero side, within
-        tol[d], is accepted, and a vertex past such a side is then moved onto
-        it, in place: to 0, or to the largest value in the mesh's dtype that
-        is at most L[d]. Does nothing when there is no mesh, or when the
-        mesh's spatial dimension differs from the domain's.
+        than tol[d] from that side. A vertex within tol[d] of a noflux or zero
+        side, on either side of it, is moved exactly onto it (to 0 or L[d]),
+        so a mesh touches such a side exactly or stays more than tol[d] clear
+        of it. A mesh that is not float64 is first replaced by a float64 copy,
+        so that L[d] is exact, and a read-only mesh with a vertex to move is
+        replaced by a copy; otherwise vertices move in place. Does nothing
+        when there is no mesh, or when the mesh's spatial dimension differs
+        from the domain's.
 
         Elements are the convex hulls of their vertices, the domain is a box,
         and interpolate_temporal_mesh is linear in time between frames, so
@@ -2668,11 +2672,11 @@ class Environment:
             return
 
         lo, hi = _vertex_bounds(mesh)
+        # Float32 rounding of a coordinate of size L is at most 2**-24*L, so a
+        #   float32 mesh meant to touch a side lands within tol.
+        tols = [2.0**-20 * float(self.L[d]) for d in range(D)]
         for d in range(D):
-            L_d = float(self.L[d])
-            # Float32 rounding of a coordinate of size L is at most 2**-24*L,
-            #   so a float32 mesh meant to touch a side lands within tol.
-            tol = 2.0**-20 * L_d
+            L_d, tol = float(self.L[d]), tols[d]
             ax = 'xyz'[d]
             if lo[d] < -tol:
                 raise ValueError(
@@ -2693,21 +2697,32 @@ class Environment:
                         "a noflux or zero boundary but must stay clear of a "
                         "periodic one.".format(ax, edge, ax, vert))
 
-        # The checks above leave vertices past a side only on a noflux or zero
-        #   side, by at most tol. Moving them onto it puts the mesh inside the
-        #   closed domain, which Swarm._domain_BC_loop relies on when it
-        #   rebuilds the part of a step past a wall: an agent ending on an
-        #   element, or leaving one, then lies at most EPS past the wall.
-        if np.issubdtype(mesh.dtype, np.floating):
-            for d in range(D):
-                if lo[d] < 0:
-                    np.maximum(mesh[..., d], 0, out=mesh[..., d])
-                if hi[d] > float(self.L[d]):
-                    top = mesh.dtype.type(self.L[d])
-                    if float(top) > float(self.L[d]):
-                        # L[d] rounded up in a float32 mesh
-                        top = np.nextafter(top, mesh.dtype.type(0))
-                    np.minimum(mesh[..., d], top, out=mesh[..., d])
+        # The checks above leave vertices within tol of a side only on a noflux
+        #   or zero side. Moving them exactly onto it makes "on the wall" an
+        #   exact test: the 2D sliders treat an element's end lying on a
+        #   noflux wall as a joint with the wall (_ibc._wall_directions), and
+        #   Swarm._domain_BC_loop relies on the mesh lying in the closed domain
+        #   when it rebuilds the part of a step past a wall.
+        if mesh.dtype != np.float64:
+            mesh = np.asarray(mesh, dtype=np.float64)
+            self._ibmesh = mesh
+        moves = []
+        for d in range(D):
+            L_d, tol = float(self.L[d]), tols[d]
+            coords = mesh[..., d]
+            for near, edge in ((lo[d] <= tol, 0.0), (hi[d] >= L_d - tol, L_d)):
+                if near:
+                    off = np.abs(coords - edge) <= tol
+                    off &= coords != edge
+                    if off.any():
+                        moves.append((d, off, edge))
+        if moves:
+            # A read-only mesh (a memory map, say) is moved in a copy.
+            if not mesh.flags.writeable:
+                mesh = mesh.copy()
+                self._ibmesh = mesh
+            for d, off, edge in moves:
+                mesh[..., d][off] = edge
 
         self._ibmesh_checked = (mesh,) + key
 
@@ -3602,7 +3617,8 @@ class Environment:
             if time > self.ibmesh_times[-1]:
                 t = ((time - self.ibmesh_times[-1])
                      / (t0 + self.ibmesh_period - self.ibmesh_times[-1]))
-                return (1-t)*self.ibmesh[-1,...] + t*self.ibmesh[0,...]
+                return _geom.mesh_between(self.ibmesh[-1,...],
+                                          self.ibmesh[0,...], t)
 
         # Enforce constant extrapolation
         if time <= self.ibmesh_times[0]:
@@ -3618,7 +3634,8 @@ class Environment:
                 # interpolate and return
                 t = (time - self.ibmesh_times[loc-1])/\
                     (self.ibmesh_times[loc] - self.ibmesh_times[loc-1])
-                return (1-t)*self.ibmesh[loc-1,...] + t*self.ibmesh[loc,...]
+                return _geom.mesh_between(self.ibmesh[loc-1,...],
+                                          self.ibmesh[loc,...], t)
 
 
     #######################################################################

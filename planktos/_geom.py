@@ -635,6 +635,14 @@ def seg_intersect_3D_plane(u, n_list, w):
         
 
 
+def mesh_between(A, B, t):
+    '''The mesh a fraction t of the way from mesh A to mesh B, (1-t)*A + t*B,
+    with each coordinate that is equal in A and B returned exactly. A vertex
+    exactly on a domain wall in both stays exactly on it.'''
+    return np.where(A == B, A, (1-t)*A + t*B)
+
+
+
 def _stable_quadratic_roots(A, B, C, desc):
     '''Both roots of At^2 + Bt + C = 0, given its discriminant desc >= 0 and
     A != 0. Takes scalars, or arrays of equal shape.

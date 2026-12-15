@@ -583,20 +583,36 @@ def test_an_agent_stopped_between_an_element_and_a_noflux_floor_records_zero():
 
 
 @pytest.mark.parametrize('ib', ['sliding', 'sticky'])
-def test_an_agent_stopped_at_a_ramp_foot_on_a_noflux_floor(ib):
+def test_an_agent_reaching_a_ramp_foot_along_a_noflux_floor(ib):
     # A ramp rising at 30 degrees from its foot at (5, 0) on the floor. The
-    #   agent passes under the ramp's line, is clamped to the floor and is
-    #   stopped at the foot. Under sliding collisions it rests against the
-    #   floor and the ramp and keeps its drift's part along the ramp; under
-    #   sticky collisions it is stuck to the static ramp.
+    #   agent passes under the ramp's line, reaches the floor at x = 4.5 and
+    #   moves along it to the foot, with 1 of its travel along the floor left.
+    #   Under sliding collisions it slides up the ramp by cos(30) of that and
+    #   keeps its drift's part along the ramp; under sticky collisions it is
+    #   stuck to the static ramp at the foot.
     th = np.pi/6
     tang = np.array([np.cos(th), np.sin(th)])
     ramp = [[[5., 0.], [5 + 2*np.cos(th), 2*np.sin(th)]]]
     drift = np.array([3., -1.])
     pos, vel, idx = _step(_drift_swarm([3., 0.5], drift, ramp), ib)
-    assert np.allclose(pos, [5., 0.], atol=POS_ATOL)
+    if ib == 'sliding':
+        assert np.allclose(pos, [5., 0.] + np.cos(th)*tang, atol=POS_ATOL)
+    else:
+        assert np.allclose(pos, [5., 0.], atol=POS_ATOL)
     expected = np.dot(drift, tang)*tang if ib == 'sliding' else [0., 0.]
     assert np.allclose(vel, expected, rtol=0, atol=1e-9)
+    assert idx == 0
+
+
+def test_an_agent_stopped_under_an_overhang_on_a_noflux_floor_records_zero():
+    # A segment leaning over the agent from its foot at (5, 0) on the floor.
+    #   The agent moves parallel to the floor, slides down the segment to the
+    #   corner where it meets the floor, and stops there against both.
+    overhang = [[[5., 0.], [4.5, 2.]]]
+    pos, vel, idx = _step(_drift_swarm([3., 0.5], [4., 0.], overhang))
+    assert np.allclose(pos, [5., 0.], atol=POS_ATOL)
+    assert pos[1] >= 0 and 2*(pos[0] - 5) + 0.5*pos[1] <= 0
+    assert np.array_equal(vel, [0., 0.])
     assert idx == 0
 
 

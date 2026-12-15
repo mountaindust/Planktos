@@ -1,22 +1,28 @@
 '''Noflux and zero domain boundaries meeting an immersed mesh in the same step.
 
 When an agent crosses a noflux wall, Swarm._domain_BC_loop clamps it to the wall
-and re-checks the part of the step after the wall crossing against the mesh, with
-sticky collisions, offset EPS into the domain. A mesh may touch a noflux wall, so
-this pins two things:
+and re-checks the part of the step after the wall crossing against the mesh,
+offset EPS into the domain: with the swarm's collision type in 2D, and with
+sticky collisions in 3D. The 2D sliders treat an element's end lying exactly on
+a noflux wall as a joint with the wall. A mesh may touch a noflux wall, so this
+pins:
 
 - a contact made earlier in the step survives the domain pass in
   ib_collision_idx, at noflux and zero edges;
 - no agent passes under the foot of an element standing on a noflux wall, in 2D
   (static and moving) and 3D, including an obstacle spanning floor to ceiling;
-- in the acute wedge between a noflux floor and an element whose foot lies up
-  to the mesh-placement tolerance below it, no agent ends on the far side of
-  the element or outside the domain, and a contact that backs an agent off
-  through the wall leaves it on the wall.
+- no agent passes under an element leaning over it from a foot on any of the
+  four walls, moving parallel or nearly parallel to the wall, so that it may
+  never cross the wall;
+- in the acute wedge between a noflux floor and an element whose foot is read
+  up to the mesh-placement tolerance below it, no agent ends on the far side of
+  the element or outside the domain, and an agent sliding into the corner
+  stops there;
+- a vertex just clear of a wall is no joint with it.
 
 The leak oracles count an agent past the element only where it cannot have gone
-around: a sticky hit, or a slide pointing toward the foot. A slide toward the
-free end may legitimately pass over it.
+around: a sticky hit, or a slide pointing toward the foot, in the frame of a
+translating element. A slide toward the free end may legitimately pass over it.
 '''
 
 import numpy as np
@@ -115,6 +121,88 @@ def test_no_leak_under_a_2D_segment_on_the_floor(moving):
     assert leaks == []
 
 
+# Coordinates along a wall: u along it and h above it. Each map takes (u, h)
+#   to (x, y) in the 10 x 10 domain, for the wall named.
+_ON_WALL = {'bottom': lambda u, h: (u, h), 'top': lambda u, h: (10 - u, 10 - h),
+            'left': lambda u, h: (h, 10 - u), 'right': lambda u, h: (10 - h, u)}
+_OFF_WALL = {'bottom': lambda x, y: (x, y), 'top': lambda x, y: (10 - x, 10 - y),
+             'left': lambda x, y: (10 - y, x), 'right': lambda x, y: (y, 10 - x)}
+
+
+@pytest.mark.parametrize('moving', [False, True])
+def test_no_leak_under_an_overhang_on_any_wall(moving):
+    # A segment from (a, 0) on the wall to (a + lean, h), leaning either way.
+    #   Agents start on its near side and move along the wall, exactly or
+    #   nearly parallel to it, into the segment. A moving segment translates
+    #   along the wall by du over the step. Defect pinned: a slide down to the
+    #   foot left the segment's end there and carried on under it, on the far
+    #   side, without crossing the wall.
+    rng = np.random.default_rng(21 + moving)
+    leaks, hits = [], 0
+    for k in range(240):
+        wall = list(_ON_WALL)[k % 4]
+        to_xy, to_uh = _ON_WALL[wall], _OFF_WALL[wall]
+        a = rng.uniform(4, 6)
+        lean = rng.uniform(-1.5, 1.5)
+        h = rng.uniform(0.5, 2.5)
+        P, Q = np.array([a, 0.]), np.array([a + lean, h])
+        seg = np.array([[to_xy(*P), to_xy(*Q)]])
+        envir = _envir_2d()
+        du = rng.uniform(-0.5, 0.5) if moving else 0.0
+        if moving:
+            shift = np.array(to_xy(du, 0.)) - np.array(to_xy(0., 0.))
+            envir.ibmesh = np.stack([seg, seg + shift])
+            envir.ibmesh_times = np.array([0.0, 1.0])
+        else:
+            envir.ibmesh = seg
+        envir.max_meshpt_dist = np.linalg.norm(Q - P)
+        y0 = rng.uniform(0.0, h)
+        x0 = a + lean*y0/h - rng.uniform(0.05, 1.0)
+        w = np.array([rng.uniform(0.5, 6),
+                      0.0 if k % 8 < 4 else rng.uniform(-0.3, 0.3)])
+        w_xy = np.array(to_xy(*w)) - np.array(to_xy(0., 0.))
+        s = _one_step(envir, to_xy(x0, y0), w_xy, 'sliding')
+        hits += s.ib_collision_idx[0] >= 0
+        p = np.array(to_uh(*np.asarray(s.positions[0], float))) - [du, 0.]
+        far_side = (Q - P)[0]*(p - P)[1] - (Q - P)[1]*(p - P)[0] < -1e-9
+        toward_foot = np.dot(w - [du, 0.], Q - P) < 0
+        if toward_foot and far_side and 0 <= p[1] <= h:
+            leaks.append((k, wall, x0, y0, w, p))
+    assert hits > 150
+    assert leaks == []
+
+
+# A vertex 2*2**-20*L above the floor, just beyond the distance within which
+#   Environment._check_ibmesh_in_domain moves a vertex onto a wall.
+_JUST_CLEAR = 2*2.0**-20*10
+
+
+def test_a_vertex_just_clear_of_a_wall_is_no_joint_with_it():
+    # A polyline along the floor, its middle vertex just above it. The agent
+    #   slides along the polyline and over the vertex.
+    envir = _envir_2d()
+    envir.ibmesh = np.array([[[3.0, 0.0], [5.0, _JUST_CLEAR]],
+                             [[5.0, _JUST_CLEAR], [7.0, 0.0]]])
+    envir.max_meshpt_dist = 2.0
+    s = _Drift(swarm_size=1, envir=envir, init=np.array([[3.5, 0.3]]), seed=1)
+    s.drift = np.array([[1.0, -0.5]])
+    for _ in range(3):
+        s.move(1.0, ib_collisions='sliding', silent=True)
+    assert envir.ibmesh[0, 1, 1] == _JUST_CLEAR
+    assert np.asarray(s.positions[0], float)[0] > 6.4
+
+
+def test_an_element_end_just_clear_of_a_wall_is_no_foot():
+    # A plate from (5, _JUST_CLEAR) down to its foot (7, 0) on the floor. An
+    #   agent sliding down it runs off the upper end and on to the floor.
+    envir = _envir_2d()
+    envir.ibmesh = np.array([[[5.0, _JUST_CLEAR], [7.0, 0.0]]])
+    envir.max_meshpt_dist = 2.0
+    s = _one_step(envir, [6.5, 0.5], [-2.0, -1.0], 'sliding')
+    p = np.asarray(s.positions[0], float)
+    assert p[0] < 4.6 and p[1] == 0.0
+
+
 def _vertical_wall(z0, z1, x=5.0, y0=2.0, y1=8.0):
     '''A rectangle in the plane x = const, y in [y0, y1], z in [z0, z1], as two
     triangles.'''
@@ -201,15 +289,10 @@ def test_no_leak_in_the_wedge_at_a_foot_just_below_the_floor():
     assert bad == []
 
 
-def test_contact_backing_off_through_a_noflux_wall_ends_on_it(monkeypatch):
-    # With the mesh check disabled, the segment's foot stays 6.3e-6 below the
-    #   floor. The agent slides off the foot, and the noflux branch's sticky
-    #   check, shifted EPS above the floor, strikes the segment; backing off
-    #   it leaves the agent below the floor. Defect pinned: each later pass
-    #   clamped the agent, struck the segment again and returned to the same
-    #   point, recursing until the stack ran out.
-    monkeypatch.setattr(planktos.Environment, '_check_ibmesh_in_domain',
-                        lambda self: None)
+def test_contact_near_a_foot_read_just_below_the_floor_ends_in_the_corner():
+    # The segment's foot is read 6.3e-6 below the floor and moved onto it by
+    #   Environment._check_ibmesh_in_domain. The agent slides down the
+    #   segment into the corner where it meets the floor and stops there.
     F = np.array([5.715684, -6.28497005e-06])
     Q = np.array([6.95146145, 1.34420817])
     envir = _envir_2d()
@@ -217,7 +300,10 @@ def test_contact_backing_off_through_a_noflux_wall_ends_on_it(monkeypatch):
     envir.max_meshpt_dist = np.linalg.norm(Q - F)
     s = _one_step(envir, [6.09893514, 0.09286646],
                   [-0.578455266, -6.80348233e-08], 'sliding')
+    F = envir.ibmesh[0, 0]
+    assert F[1] == 0.0
     p = np.asarray(s.positions[0], float)
-    assert p[1] == 0.0
+    assert np.allclose(p, F, atol=1e-5) and p[1] >= 0.0
     assert (Q - F)[0]*(p - F)[1] - (Q - F)[1]*(p - F)[0] < 0   # its own side
     assert s.ib_collision_idx[0] == 0
+    assert np.array_equal(np.asarray(s.velocities[0]), [0.0, 0.0])

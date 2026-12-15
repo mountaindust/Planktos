@@ -11,6 +11,8 @@
 - Bug fix: calculate_FTLE integrates to exactly T, shortening the last step when T - t0 is not a multiple of dt.
 - Bug fix: an agent against a boundary now records its end-of-step velocity less any part pressing in; a stuck agent, the boundary's.
 - Bug fix: accelerations is now always the change in velocities over the step, divided by dt.
+- Bug fix: in 2D, an agent sliding down an element to its foot on a noflux wall could pass under it.
+- A mesh vertex within 2**-20*L of a noflux or zero boundary is now moved exactly onto it.
 - other minor bug fixes
 
 1.1.0

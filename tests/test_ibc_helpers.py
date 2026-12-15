@@ -122,7 +122,7 @@ def test_degenerate_triangle_contains_nothing(label, verts):
 def test_static_worker_matches_the_direct_call():
     mesh = h.wall_segments(20, 5.0)
     start = np.array([4.9, 5.0]); end = np.array([5.3, 5.4])
-    shared = ('static', mesh, h.max_meshpt_dist(mesh), 'sliding')
+    shared = ('static', mesh, h.max_meshpt_dist(mesh), 'sliding', ())
 
     worker = _ibc.make_ib_worker(shared)
     agent_idx, result = worker((7, start, end))
@@ -141,7 +141,7 @@ def test_moving_worker_matches_the_direct_call():
     start = np.array([4.8, 5.0]); end = np.array([6.3, 5.0])
     mmd = h.max_meshpt_dist(start_mesh)
     max_mov = float(np.linalg.norm(end_mesh - start_mesh, axis=-1).max())
-    shared = ('moving', start_mesh, end_mesh, mmd, max_mov, 'sliding')
+    shared = ('moving', start_mesh, end_mesh, mmd, max_mov, 'sliding', ())
 
     worker = _ibc.make_ib_worker(shared)
     agent_idx, result = worker((3, start, end))
@@ -226,3 +226,39 @@ def test_near_fold_stays_on_the_agent_side_of_both_lines():
     out, d_cur, d_adj = _joint(V_J, 1e-5)
     assert d_cur > 0 and d_adj > 0, (d_cur, d_adj)
     assert np.linalg.norm(out - V_J) <= 1e3*EPS_J
+
+
+# --------------------------------------------------------------------------- #
+#             _wall_directions: an element ends on a wall exactly             #
+# --------------------------------------------------------------------------- #
+
+_FLOOR = ((1, 0.0, 1),)          # the noflux wall y = 0, inward normal +y
+
+
+def test_a_vertex_exactly_on_a_wall_gives_its_direction():
+    # An element leaning up and to the left from (5, 0); the agent on its
+    #   left, so the wall runs from the vertex toward -x.
+    dirs = _ibc._wall_directions(np.array([5.0, 0.0]),
+                                 np.array([-0.8, 0.6]), _FLOOR)
+    assert len(dirs) == 1
+    np.testing.assert_array_equal(dirs[0][0], [-1.0, 0.0])
+    np.testing.assert_array_equal(dirs[0][1], [0.0, 1.0])
+
+
+def test_a_vertex_off_a_wall_by_one_float_spacing_gives_none():
+    V = np.array([5.0, np.nextafter(0.0, 1.0)])
+    assert _ibc._wall_directions(V, np.array([-0.8, 0.6]), _FLOOR) == []
+
+
+def test_a_moving_vertex_must_be_on_the_wall_at_both_times():
+    on = np.array([[5.0, 0.0], [5.5, 0.0]])
+    off = np.array([[5.0, 0.0], [5.5, 1e-3]])
+    n = np.array([-0.8, 0.6])
+    assert len(_ibc._wall_directions(on, n, _FLOOR)) == 1
+    assert _ibc._wall_directions(off, n, _FLOOR) == []
+
+
+def test_a_wall_containing_the_element_gives_none():
+    # The element lies along the floor, its normal along the wall's.
+    assert _ibc._wall_directions(np.array([5.0, 0.0]),
+                                 np.array([0.0, 1.0]), _FLOOR) == []
