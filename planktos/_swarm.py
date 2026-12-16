@@ -2183,14 +2183,12 @@ class Swarm:
         - noflux: the agent is clamped to the wall, the wall is added to its
           wall contacts, and w[idx, dim] is set to 0, since the agent then
           moves along the wall. With an immersed mesh, the piece from the wall
-          crossing to the clamped position is checked shifted EPS into the
-          domain along the wall's inward normal, with ib_collisions in 2D and
-          with sticky collisions in 3D. On a contact the agent goes where the
-          check placed it, with the contacts it reports, moved back onto the
-          wall if that is past the wall. A 3D agent stopped by the sticky
-          check is stuck to the element when ib_collisions is 'sticky', and
-          otherwise rests against the element and the wall. With no contact
-          it stays at the clamped position, its mesh contacts unchanged.
+          crossing to the clamped position is checked with ib_collisions,
+          shifted EPS into the domain along the wall's inward normal (see
+          _ibc._check_off_walls). On a contact the agent goes where the check
+          placed it, with the contacts it reports, moved back onto the wall
+          if that is past the wall. With no contact it stays at the clamped
+          position, its mesh contacts unchanged.
         - periodic: the agent is wrapped. With an immersed mesh, the piece from
           the re-entry edge to the wrapped position is checked with
           ib_collisions, and its mesh contacts become the piece's.
@@ -2208,8 +2206,7 @@ class Swarm:
         dt : float
             length of the time step
         ib_collisions : {None, 'sliding', 'sticky'}
-            collision type for periodic pieces and for 2D noflux pieces;
-            None skips all piece checks
+            collision type for the piece checks; None skips them
         w : (N, D) ndarray
             the step's free displacement, updated in place by noflux clamps
         shared : tuple or None
@@ -2302,37 +2299,22 @@ class Swarm:
                     record.walls[side_idx, dim] = -sign
                     if has_ib:
                         # The piece from the wall crossing to the clamped
-                        #   position lies in the wall plane, where an element
-                        #   touching the wall has an edge; the intersection
-                        #   routines are degenerate for a path coplanar with an
-                        #   element's edge. So check it EPS inside the domain.
-                        #   The 2D sliders treat an element's end on the wall
-                        #   as a joint with it, so a slide stops in the corner
-                        #   there; in 3D the piece is checked with sticky
-                        #   collisions, which stop it at the element.
-                        mode = ib_collisions if D == 2 else 'sticky'
+                        #   position lies exactly in the wall plane, so the
+                        #   worker checks it EPS inside the domain, and stops
+                        #   a slide that runs into the wall where an element
+                        #   meets it (see _ibc._check_off_walls).
                         for n, idx in enumerate(side_idx):
                             startpt = startpts[n]
+                            startpt[dim] = edge
                             endpt = np.asarray(ma.getdata(self.positions[idx,:]),
                                                dtype=float).copy()
-                            off = np.zeros(D)
-                            off[dim] = -sign*_ibc._boundary_eps(startpt, endpt)
-                            result = self._IBC_routine(idx, startpt + off,
-                                                       endpt + off, mode,
-                                                       shared, 1 - s[n])
+                            result = self._IBC_routine(idx, startpt, endpt,
+                                                       ib_collisions, shared,
+                                                       1 - s[n])
                             # With no contact the agent stays clamped on the
                             #   wall; on one it moves as the check placed it.
                             if result[1] is not None:
-                                # A sliding agent stopped by the 3D sticky
-                                #   check rests against the element and the
-                                #   wall rather than sticking to the element.
-                                resting = mode != ib_collisions
-                                if resting:
-                                    result = (result[0], (result[1][0], False),
-                                              result[2])
                                 self._apply_ib_result(idx, result, record)
-                                if resting:
-                                    record.walls[idx, dim] = -sign
                                 # Near an element's foot on the wall, the 3D
                                 #   back-off can point out through the wall.
                                 #   The agent goes back onto the wall, so it

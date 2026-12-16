@@ -1935,8 +1935,80 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
 # per-agent argument tiny and avoiding re-pickling the mesh for every agent.
 
 
+def _check_off_walls(check, startpt, endpt, walls, ib_collisions):
+    '''Run check(startpt, endpt, mode), a call to apply_internal_static_BC or
+    apply_internal_moving_BC with collision type mode, with a path lying
+    exactly in a noflux wall checked a distance EPS inside it.
+
+    A path lying in no wall of walls is checked as it is, with mode
+    ib_collisions. Otherwise, for each wall (dim, coord, inward) in walls
+    (see _wall_directions) with startpt[dim] == endpt[dim] == coord, the path
+    is shifted by inward*EPS along dim, where EPS = _boundary_eps(startpt,
+    endpt), and checked with mode ib_collisions. The result is then:
+
+    - with no contact, (endpt, None, None), endpt unshifted;
+    - with a contact ending strictly inside each wall the path lies in, the
+      shifted check's result, with the agent also resting against each of
+      those walls whose coordinate the check left exactly at the shifted
+      path's;
+    - otherwise, the shifted path checked with sticky collisions, except
+      that the agent rests against the element, not stuck to it, and also
+      against each wall the path lies in.
+
+    A wall the agent rests against is given in the contacts as index None
+    with the wall's inward unit normal.
+
+    Returns
+    -------
+    tuple (new_loc, contact, mesh_idx), as check returns it
+    '''
+    # A mesh vertex meant to touch a noflux wall lies exactly on it (see
+    #   Environment._check_ibmesh_in_domain), so a path in the wall's plane
+    #   runs along the line or plane of an element's edge there. The
+    #   intersection routines are degenerate for such a path; EPS inside the
+    #   wall it crosses the element's interior instead.
+    D = len(startpt)
+    inward = np.zeros(D)
+    for dim, coord, sign in walls:
+        if startpt[dim] == coord and endpt[dim] == coord:
+            inward[dim] = sign
+    if not inward.any():
+        return check(startpt, endpt, ib_collisions)
+    on = np.nonzero(inward)[0]
+    off = inward*_boundary_eps(startpt, endpt)
+    p0, p1 = startpt + off, endpt + off
+    new_loc, contact, mesh_idx = check(p0, p1, ib_collisions)
+    if contact is None:
+        return endpt, None, None
+    if all(inward[d]*(new_loc[d] - startpt[d]) > 0 for d in on):
+        # An agent the check carried only across the wall's plane, as along
+        #   an element standing on it, still rests against the wall; the
+        #   shift is all that separates them.
+        resting = [d for d in on if new_loc[d] == p0[d]]
+        stuck = contact[1]
+    else:
+        # A 3D slide reaching an element's edge that lies in the wall runs
+        #   off the element there, into the wall and past the element. The
+        #   element and the wall meet along that edge, enclosing the agent
+        #   between them, so it stops at the element and rests against both.
+        #   The 2D sliders stop in the corner where an element ends on a wall
+        #   (see _wall_directions), inside the wall.
+        new_loc, contact, mesh_idx = check(p0, p1, 'sticky')
+        resting = on
+        stuck = False
+    walls_on = []
+    for d in resting:
+        n = np.zeros(D)
+        n[d] = inward[d]
+        walls_on.append((None, n))
+    return new_loc, (contact[0] + walls_on, stuck), mesh_idx
+
+
 def _ib_worker_static(arg, mesh, max_meshpt_dist, ib_collisions, walls=()):
     '''Per-agent static-mesh IB collision worker for pool.map.
+
+    A path lying exactly in a noflux wall is checked EPS inside it (see
+    _check_off_walls).
 
     Parameters
     ----------
@@ -1955,14 +2027,18 @@ def _ib_worker_static(arg, mesh, max_meshpt_dist, ib_collisions, walls=()):
         idx is echoed back so results can be applied independent of ordering.
     '''
     idx, startpt, endpt = arg
-    res = apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
-                                   ib_collisions=ib_collisions, walls=walls)
-    return idx, res
+    def check(p0, p1, mode):
+        return apply_internal_static_BC(p0, p1, mesh, max_meshpt_dist,
+                                        ib_collisions=mode, walls=walls)
+    return idx, _check_off_walls(check, startpt, endpt, walls, ib_collisions)
 
 
 def _ib_worker_moving(arg, start_mesh, end_mesh, max_meshpt_dist, max_mov,
                       ib_collisions, walls=()):
     '''Per-agent moving-mesh IB collision worker for pool.map.
+
+    A path lying exactly in a noflux wall is checked EPS inside it (see
+    _check_off_walls).
 
     Parameters
     ----------
@@ -1982,10 +2058,11 @@ def _ib_worker_moving(arg, start_mesh, end_mesh, max_meshpt_dist, max_mov,
     tuple (idx, (new_loc, contact, mesh_idx))
     '''
     idx, startpt, endpt = arg
-    res = apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
-                                   max_meshpt_dist, max_mov,
-                                   ib_collisions=ib_collisions, walls=walls)
-    return idx, res
+    def check(p0, p1, mode):
+        return apply_internal_moving_BC(p0, p1, start_mesh, end_mesh,
+                                        max_meshpt_dist, max_mov,
+                                        ib_collisions=mode, walls=walls)
+    return idx, _check_off_walls(check, startpt, endpt, walls, ib_collisions)
 
 
 def make_ib_worker(shared):

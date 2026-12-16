@@ -13,6 +13,7 @@
 - Bug fix: accelerations is now always the change in velocities over the step, divided by dt.
 - Bug fix: in 2D, an agent sliding down an element to its foot on a noflux wall could pass under it.
 - A mesh vertex within 2**-20*L of a noflux or zero boundary is now moved exactly onto it.
+- Bug fix: an agent on a noflux wall, moving along it, could pass under an element standing on the wall.
 - other minor bug fixes
 
 1.1.0

@@ -1,9 +1,10 @@
 '''Noflux and zero domain boundaries meeting an immersed mesh in the same step.
 
 When an agent crosses a noflux wall, Swarm._domain_BC_loop clamps it to the wall
-and re-checks the part of the step after the wall crossing against the mesh,
-offset EPS into the domain: with the swarm's collision type in 2D, and with
-sticky collisions in 3D. The 2D sliders treat an element's end lying exactly on
+and re-checks the part of the step after the wall crossing against the mesh. A
+path lying exactly in a noflux wall, such as that part, is checked EPS inside
+the wall, and a 3D slide that runs into the wall stops at the element
+(_ibc._check_off_walls). The 2D sliders treat an element's end lying exactly on
 a noflux wall as a joint with the wall. A mesh may touch a noflux wall, so this
 pins:
 
@@ -13,7 +14,10 @@ pins:
   (static and moving) and 3D, including an obstacle spanning floor to ceiling;
 - no agent passes under an element leaning over it from a foot on any of the
   four walls, moving parallel or nearly parallel to the wall, so that it may
-  never cross the wall;
+  never cross the wall, nor when it lies exactly on the wall and moves
+  exactly along it, in 2D and 3D;
+- an agent clamped to the floor slides along a 3D wall standing on it, and its
+  velocity presses into neither;
 - in the acute wedge between a noflux floor and an element whose foot is read
   up to the mesh-placement tolerance below it, no agent ends on the far side of
   the element or outside the domain, and an agent sliding into the corner
@@ -172,6 +176,46 @@ def test_no_leak_under_an_overhang_on_any_wall(moving):
     assert leaks == []
 
 
+@pytest.mark.parametrize('moving', [False, True])
+def test_no_leak_for_an_agent_moving_exactly_along_the_wall_it_lies_on(moving):
+    # The overhang test's segments, with the agent exactly on the wall and
+    #   moving exactly along it, so its path runs through the foot, or, for a
+    #   moving segment, along the line the foot travels. Defect pinned: the
+    #   check of that path missed the segment, and the agent passed under it.
+    rng = np.random.default_rng(41 + moving)
+    leaks, hits = [], 0
+    for k in range(240):
+        wall = list(_ON_WALL)[k % 4]
+        to_xy, to_uh = _ON_WALL[wall], _OFF_WALL[wall]
+        a = rng.uniform(4, 6)
+        lean = rng.uniform(-1.5, 1.5)
+        h = rng.uniform(0.5, 2.5)
+        P, Q = np.array([a, 0.]), np.array([a + lean, h])
+        seg = np.array([[to_xy(*P), to_xy(*Q)]])
+        envir = _envir_2d()
+        du = rng.uniform(-0.5, 0.5) if moving else 0.0
+        if moving:
+            shift = np.array(to_xy(du, 0.)) - np.array(to_xy(0., 0.))
+            envir.ibmesh = np.stack([seg, seg + shift])
+            envir.ibmesh_times = np.array([0.0, 1.0])
+        else:
+            envir.ibmesh = seg
+        envir.max_meshpt_dist = np.linalg.norm(Q - P)
+        x0 = a - rng.uniform(0.05, 1.0)
+        w = np.array([rng.uniform(0.5, 6), 0.0])
+        w_xy = np.array(to_xy(*w)) - np.array(to_xy(0., 0.))
+        ib = ['sliding', 'sticky'][(k//4) % 2]
+        s = _one_step(envir, to_xy(x0, 0.0), w_xy, ib)
+        hits += s.ib_collision_idx[0] >= 0
+        p = np.array(to_uh(*np.asarray(s.positions[0], float))) - [du, 0.]
+        far_side = (Q - P)[0]*(p - P)[1] - (Q - P)[1]*(p - P)[0] < -1e-9
+        toward_foot = ib == 'sticky' or np.dot(w - [du, 0.], Q - P) < 0
+        if toward_foot and far_side and 0 <= p[1] <= h:
+            leaks.append((k, wall, ib, x0, w, p))
+    assert hits > 200
+    assert leaks == []
+
+
 # A vertex 2*2**-20*L above the floor, just beyond the distance within which
 #   Environment._check_ibmesh_in_domain moves a vertex onto a wall.
 _JUST_CLEAR = 2*2.0**-20*10
@@ -249,6 +293,51 @@ def test_no_leak_past_a_3D_obstacle_spanning_floor_to_ceiling(down):
         if p[0] > 5:
             leaks.append((k, x0, w, p))
     assert leaks == []
+
+
+def test_no_leak_under_a_3D_plate_for_an_agent_moving_along_the_floor():
+    # A plate standing on the floor z = 0 along its bottom edge x = a, leaning
+    #   either way. Agents lie exactly on the floor on the -x side and move
+    #   exactly along it into the plate, so the path runs in the plane of the
+    #   plate's bottom edge. Defect pinned: under a plate leaning over them,
+    #   they passed under its bottom edge.
+    rng = np.random.default_rng(3)
+    leaks, hits = [], 0
+    for k in range(120):
+        lean = rng.uniform(-1.5, 1.5)
+        h = rng.uniform(0.5, 2.5)
+        a = rng.uniform(3, 6)
+        A, B = [a, 2, 0], [a, 8, 0]
+        C, D = [a + lean, 8, h], [a + lean, 2, h]
+        envir = _envir_3d()
+        envir.ibmesh = np.array([[A, B, C], [A, C, D]], float)
+        envir.max_meshpt_dist = 10.0
+        x0 = [a - rng.uniform(0.05, 1.5), rng.uniform(3, 7), 0.0]
+        w = [rng.uniform(1, 4), rng.uniform(-0.3, 0.3), 0.0]
+        ib = ['sliding', 'sticky'][k % 2]
+        s = _one_step(envir, x0, w, ib)
+        hits += s.ib_collision_idx[0] >= 0
+        p = np.asarray(s.positions[0], float)
+        # Past the plate: on its +x side, below its top edge, between its ends.
+        if lean*p[2] - h*(p[0] - a) < -1e-9 and p[2] < h and 2 < p[1] < 8:
+            leaks.append((k, ib, lean, x0, w, p))
+    assert hits > 100
+    assert leaks == []
+
+
+def test_an_agent_clamped_to_the_floor_slides_along_a_3D_wall_standing_on_it():
+    # The agent crosses the floor early in the step and is clamped to it. The
+    #   rest of its step runs along the floor into the wall x = 5 standing on
+    #   it, then along the wall in y, resting against both: its velocity
+    #   loses the parts pressing into the wall and the floor.
+    envir = _envir_3d()
+    envir.ibmesh, envir.max_meshpt_dist = _vertical_wall(0.0, 2.0)
+    s = _one_step(envir, [4.5, 5.0, 0.05], [1.0, 0.3, -1.0], 'sliding')
+    p = np.asarray(s.positions[0], float)
+    assert 5 - 1e-5 < p[0] < 5 and np.isclose(p[1], 5.3) and 0 <= p[2] < 1e-5
+    assert s.ib_collision_idx[0] >= 0
+    assert np.allclose(np.asarray(s.velocities[0]), [0.0, 0.3, 0.0],
+                       rtol=0, atol=1e-15)
 
 
 # --------------------------------------------------------------------------- #
