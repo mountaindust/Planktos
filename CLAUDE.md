@@ -179,9 +179,13 @@ Biology* 84(72). Docs: https://planktos.readthedocs.io
   and `master` is merged into `vtk` afterwards. **One exception, by the user's
   decision** *(2026-11-25)*: `periodic_time` (fluid and moving-mesh data covering one
   cycle repeat indefinitely), because research needs it within the month.
-  **Next: tag `v1.1.1`, then merge `master` into `vtk`** *(as of 2026-12-01)*. The
-  planned fixes are in, the last being issue #76 (the 3D static slider's back-off at
-  concave folds and corners, which is not in the bug report).
+  **v1.1.1 is held open** *(as of 2026-12-16)*. Every planned fix is in, the last
+  being the domain-boundary × immersed-boundary fixes (2026-12-15). The user is
+  holding the release until the paper's validation work clears and resubmission is
+  near. Until then, a bug that validation turns up is fixed on `master`, under
+  1.1.1 in `changelog.txt`. **The user tags `v1.1.1` on GitHub, by creating the
+  release**: never create or push the tag locally. Fetch tags (`git fetch --tags`)
+  before deciding whether it exists. After the release, merge `master` into `vtk`.
 - **`vtk`** — *(as of 2026-11-14)* **the development branch. You are usually here.**
   Its work: **move 3D plotting from matplotlib to vtk**, through PyVista (already a
   required dependency), unlocking 3D visualization
