@@ -668,6 +668,11 @@ def seg_intersect_2D_multilinear_poly(P0, P1, Q0, Q1, Q2, Q3, get_all=False):
     and Q3_list (t=1). All arguments are assumed to be given as 2D spatial
     points or a list of spatial points in the case of the Q parameters.
 
+    The point P(t) = P0 + t*(P1 - P0) lies on the line through element n at
+    the roots t of a quadratic, at most two in [0, 1]. Element n's
+    intersection is the earliest of those roots at which P(t) lies on the
+    element itself, between its two end points at time t, ends included.
+
     The mathematics behind this function are given in 
     docs/notes/Intersection_w_multilinear_polynomial.md
     
@@ -728,141 +733,81 @@ def seg_intersect_2D_multilinear_poly(P0, P1, Q0, Q1, Q2, Q3, get_all=False):
     B = cross(D, F) - cross(E, a)
     C = cross(a, b)
 
-    if len(Q0.shape) == 1:
-        # Single mesh element case
+    # Work on arrays of elements; a single element is a list of one.
+    single = Q0.ndim == 1
+    if single:
+        Q0, Q1, Q2, Q3 = Q0[None], Q1[None], Q2[None], Q3[None]
+        v0, v1 = v0[None], v1[None]
+        A, B, C = np.atleast_1d(A), np.atleast_1d(B), np.atleast_1d(C)
 
-        # Check for linear case
-        if abs(A) < np.finfo(float).eps * 100:
-            # 0 = Bt + C
-            # Assume that if B == 0, no solution
-            if abs(B) < np.finfo(float).eps * 100:
-                return None
-            else:
-                t_I = -C/B
-                if t_I<0 or 1<t_I:
-                    return None
-        else:
-            desc = B**2 - 4*A*C
-            if desc < 0:
-                return None
-            t_1, t_2 = _stable_quadratic_roots(A, B, C, desc)
-            if (0<=t_1<=1) and not (0<=t_2<=1):
-                t_I = t_1
-            elif (0<=t_2<=1) and not (0<=t_1<=1):
-                t_I = t_2
-            elif (0<=t_1<=1) and (0<=t_2<=1) and t_1<=t_2:
-                t_I = t_1
-            elif (0<=t_1<=1) and (0<=t_2<=1) and t_1>t_2:
-                t_I = t_2
-            else:
-                return None
-        ### Take only solutions within spatial bounds of moving mesh element ###
-        cross_pt = P0 + t_I*w
-        first_pt = Q0 + (Q2-Q0)*t_I
-        second_pt = Q1 + (Q3-Q1)*t_I
-        cross_vec = cross_pt - first_pt
-        elem_vec = (second_pt-first_pt)
-        elem_vec_norm = np.linalg.norm(elem_vec)
-        elem_vec /= elem_vec_norm # make into unit vector
-        # project cross point onto element; should be within zero and 
-        #   the length of the element
-        proj_len = np.dot(cross_vec,elem_vec)
-        if 0 <= proj_len <= elem_vec_norm:
-            return (cross_pt, t_I, first_pt, second_pt, None)
-        else:
-            return None
-    else:
-        # Multiple mesh elements Q
-        t_sol = -np.ones(Q0.shape[0])
+    # roots[n] holds element n's times t in [0, 1] at which P crosses the
+    #   element's line, in increasing order, NaN where there is none. When A
+    #   is negligible the equation is linear, Bt + C = 0, and with B also
+    #   negligible it is taken to have no solution.
+    small = np.finfo(float).eps * 100
+    roots = np.full((len(A), 2), np.nan)
+    linear = np.abs(A) < small
+    lin = linear & ~(np.abs(B) < small)
+    roots[lin, 0] = -C[lin]/B[lin]
 
-        # Check for linear special case
-        is_linear = np.abs(A) < np.finfo(float).eps * 100
-        if is_linear.any():
-            # 0 = Bt + C
-            # Assume that if B == 0, no solution
-            B_zero = np.abs(B) < np.finfo(float).eps * 100
-            linear_sol = -C[np.logical_and(is_linear,~B_zero)]/ \
-                          B[np.logical_and(is_linear,~B_zero)]
-            linear_sol[linear_sol<0] = -1
-            linear_sol[linear_sol>1] = -1
-            t_sol[np.logical_and(is_linear,~B_zero)] = linear_sol
-            A = A[~is_linear]; B = B[~is_linear]; C = C[~is_linear]
+    # #  In case high accuracy is needed because of square and square-root
+    # with decimal.localcontext() as ctx:
+    #     ctx.prec = 35
+    #     no_sol = np.full_like(A, False)
+    #     t_sol_1 = []
+    #     t_sol_2 = []
+    #     for n in range(A.size):
+    #         A_dec = decimal.Decimal(A[n]); B_dec = decimal.Decimal(B[n])
+    #         C_dec = decimal.Decimal(C[n])
+    #         desc_dec = B_dec**2 - 4*A_dec*C_dec
+    #         no_sol[n] = desc_dec < 0
+    #         if not no_sol[n]:
+    #             t_sol_1.append(float((-B_dec + desc_dec.sqrt())/(2*A_dec)))
+    #             t_sol_2.append(float((-B_dec - desc_dec.sqrt())/(2*A_dec)))
+    # t_sol_1 = np.array(t_sol_1)
+    # t_sol_2 = np.array(t_sol_2)
 
-        ### Calculate and check discriminant ###
+    desc = B**2 - 4*A*C
+    real = ~linear & (desc >= 0)
+    t_1, t_2 = _stable_quadratic_roots(A[real], B[real], C[real], desc[real])
+    roots[real, 0] = np.minimum(t_1, t_2)
+    roots[real, 1] = np.maximum(t_1, t_2)
+    roots[~((0 <= roots) & (roots <= 1))] = np.nan
 
-        # #  In case high accuracy is needed because of square and square-root
-        # with decimal.localcontext() as ctx:
-        #     ctx.prec = 35
-        #     no_sol = np.full_like(A, False)
-        #     t_sol_1 = []
-        #     t_sol_2 = []
-        #     for n in range(A.size):
-        #         A_dec = decimal.Decimal(A[n]); B_dec = decimal.Decimal(B[n])
-        #         C_dec = decimal.Decimal(C[n])
-        #         desc_dec = B_dec**2 - 4*A_dec*C_dec
-        #         no_sol[n] = desc_dec < 0
-        #         if not no_sol[n]:
-        #             t_sol_1.append(float((-B_dec + desc_dec.sqrt())/(2*A_dec)))
-        #             t_sol_2.append(float((-B_dec - desc_dec.sqrt())/(2*A_dec)))
-        # t_sol_1 = np.array(t_sol_1)
-        # t_sol_2 = np.array(t_sol_2)
-
-        desc = B**2 - 4*A*C
-        no_sol = desc < 0
-        has_deg2_sol = ~is_linear; has_deg2_sol[~is_linear] = ~no_sol
-        A = A[~no_sol]; B = B[~no_sol]; C = C[~no_sol]
-
-        # Get solutions
-        t_sol_1, t_sol_2 = _stable_quadratic_roots(A, B, C, desc[~no_sol])
-        t_sol_1_bool = np.logical_and(0<=t_sol_1,t_sol_1<=1)
-        t_sol_2_bool = np.logical_and(0<=t_sol_2,t_sol_2<=1)
-        t_sol_both_bool =np.logical_and(t_sol_1_bool,t_sol_2_bool)
-        t_sol_c = -np.ones_like(t_sol_1)
-        t_sol_c[np.logical_and(t_sol_1_bool,~t_sol_both_bool)] = \
-            t_sol_1[np.logical_and(t_sol_1_bool,~t_sol_both_bool)]
-        t_sol_c[np.logical_and(t_sol_2_bool,~t_sol_both_bool)] = \
-            t_sol_2[np.logical_and(t_sol_2_bool,~t_sol_both_bool)]
-        t_sol_c[np.logical_and(t_sol_both_bool,t_sol_1<=t_sol_2)] = \
-            t_sol_1[np.logical_and(t_sol_both_bool,t_sol_1<=t_sol_2)]
-        t_sol_c[np.logical_and(t_sol_both_bool,t_sol_1>t_sol_2)] = \
-            t_sol_2[np.logical_and(t_sol_both_bool,t_sol_1>t_sol_2)]
-        
-        t_sol[has_deg2_sol] = t_sol_c
-
-        ### Take only solutions within spatial bounds of moving mesh element ###
-        closest_int = (None, -1)
-        intersections = []
-        for n, t_I in zip(np.arange(len(t_sol))[t_sol!=-1], t_sol[t_sol!=-1]):
-            # if get_all is False, we only care about the closest intersection!
-            # see if we need to worry about each one, and then record as appropriate
-            if closest_int[1] == -1 or closest_int[1] > t_I or get_all:
-                cross_pt = P0 + t_I*w
-                # Check if intersection is within mesh element
-                first_pt = Q0[n] + (Q2[n]-Q0[n])*t_I
-                second_pt = Q1[n] + (Q3[n]-Q1[n])*t_I
-                cross_vec = cross_pt - first_pt
-                elem_vec = (second_pt-first_pt)
-                elem_vec_norm = np.linalg.norm(elem_vec)
-                elem_vec /= elem_vec_norm # make into unit vector
-                # project cross point onto element; should be within zero and 
-                #   the length of the element
-                proj_len = np.dot(cross_vec,elem_vec)
-                if 0 <= proj_len <= elem_vec_norm:
-                    intersec = (cross_pt, t_I, first_pt, second_pt, n)
-                    if get_all:
-                        intersections.append(intersec)
-                    else:
-                        closest_int = intersec
-        if not get_all:
-            if closest_int[0] is None:
-                return None
-            else:
-                return closest_int
-        else:
-            if len(intersections) == 0:
-                return None
-            else:
-                return intersections
+    ### Take only solutions within spatial bounds of moving mesh element ###
+    # A crossing of the element's line beyond one of its ends is no hit, but
+    #   P may cross the line again later, on the element: so each element's
+    #   roots are tried in increasing t, and its intersection is the first
+    #   that lies on it.
+    intersections = []
+    for n in np.nonzero(~np.isnan(roots[:, 0]) | ~np.isnan(roots[:, 1]))[0]:
+        for t_I in roots[n]:
+            if np.isnan(t_I):
+                continue
+            # if get_all is False, only an earlier intersection matters
+            if not get_all and intersections and intersections[0][1] <= t_I:
+                break
+            cross_pt = P0 + t_I*w
+            first_pt = Q0[n] + v0[n]*t_I
+            second_pt = Q1[n] + v1[n]*t_I
+            cross_vec = cross_pt - first_pt
+            elem_vec = (second_pt-first_pt)
+            elem_vec_norm = np.linalg.norm(elem_vec)
+            elem_vec /= elem_vec_norm # make into unit vector
+            # project cross point onto element; should be within zero and
+            #   the length of the element
+            proj_len = np.dot(cross_vec,elem_vec)
+            if 0 <= proj_len <= elem_vec_norm:
+                intersec = (cross_pt, t_I, first_pt, second_pt,
+                            None if single else int(n))
+                if get_all:
+                    intersections.append(intersec)
+                else:
+                    intersections = [intersec]
+                break
+    if len(intersections) == 0:
+        return None
+    return intersections if get_all else intersections[0]
 
 
 

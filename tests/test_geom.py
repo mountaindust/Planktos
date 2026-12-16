@@ -189,6 +189,29 @@ def test_multilinear_degenerates_to_static():
     assert np.allclose(x, [5.0, 5.0])
 
 
+@pytest.mark.parametrize('branch', ['single', 'vectorized'])
+def test_multilinear_hit_at_the_later_of_two_line_crossings(branch):
+    # A segment pivoting about Q0 = (0, 0), its far end going (1, 1) -> (1, -1).
+    #   The agent (-1.2, -0.48) -> (0.8, -0.48) crosses the turning line at
+    #   t = 0.2, at x = -0.8, beyond the pivot end, and again at t = 0.9, at
+    #   (0.6, -0.48), on the segment. Defect pinned: only the earlier crossing
+    #   was tested, so the hit was missed.
+    Q0 = np.array([0., 0.]); Q1 = np.array([1., 1.])
+    Q2 = np.array([0., 0.]); Q3 = np.array([1., -1.])
+    P0 = np.array([-1.2, -0.48]); P1 = np.array([0.8, -0.48])
+    if branch == 'vectorized':
+        # with a far-away element first, which no crossing reaches
+        far = np.array([[50., 50.], [51., 50.]])
+        Q0, Q1, Q2, Q3 = (np.stack([f, q]) for f, q in
+                          zip([far[0], far[1], far[0], far[1]], [Q0, Q1, Q2, Q3]))
+    x, t_I, q0t, q1t, idx = _geom.seg_intersect_2D_multilinear_poly(
+        P0, P1, Q0, Q1, Q2, Q3)
+    assert np.isclose(t_I, 0.9)
+    assert np.allclose(x, [0.6, -0.48])
+    assert np.allclose(q0t, [0.0, 0.0]) and np.allclose(q1t, [1.0, -0.8])
+    assert idx == (1 if branch == 'vectorized' else None)
+
+
 # ---- contacts within roundoff of the moving line ----------------------------
 # The quadratic's coefficients were formed in absolute coordinates, where its
 # constant term C, near zero for an agent within roundoff of the line, is a sum
