@@ -222,10 +222,12 @@ def _clear_of_mesh(pt, n_cur, mesh, idx, EPS, walls=()):
     its nearer vertex, and name the elements the result rests against.
 
     pt lies on mesh[idx], and n_cur is the element's unit normal toward the
-    agent. Finds the adjacent element, or noflux wall in walls (see
-    _wall_directions), at pt's nearer vertex that closes off the agent's side
-    of the joint, and returns _clear_of_joint's point for that joint. When
-    none there heads toward the agent, returns pt + EPS*n_cur.
+    agent. walls holds the domain's noflux walls as (dim, coord, inward)
+    tuples: each is the line x[dim] = coord, and inward, +1 or -1, is the sign
+    along dim of its inward normal. Finds the adjacent element, or wall in
+    walls, at pt's nearer vertex that closes off the agent's side of the
+    joint, and returns _clear_of_joint's point for that joint. When none
+    there heads toward the agent, returns pt + EPS*n_cur.
 
     Returns
     -------
@@ -549,13 +551,15 @@ def apply_internal_static_BC(startpt, endpt, mesh, max_meshpt_dist,
         (used to determine how far away from startpt to search for
         mesh elements)
     ib_collisions : {'sliding' (default), 'sticky'}
-        Type of interaction with immersed boundaries. In sliding 
+        Type of interaction with immersed boundaries. In sliding
         collisions, conduct recursive vector projection until the length of
-        the original vector is exhausted. In sticky collisions, just return 
-        the point of intersection.
+        the original vector is exhausted. In sticky collisions, return the
+        point of intersection backed off a small distance EPS along the path,
+        toward startpt.
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions). In 2D, a slide
-        reaching an element's end that lies on one treats the wall as an
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal. In 2D, a
+        slide reaching an element's end that lies on one treats the wall as an
         element joined to it there.
 
     Returns
@@ -716,14 +720,18 @@ def apply_internal_moving_BC(startpt, endpt, start_mesh, end_mesh,
     max_mov : float
         maximum distance any mesh vertex moved
     ib_collisions : {'sliding' (default), 'sticky'}
-        Type of interaction with immersed boundaries. In sliding 
+        Type of interaction with immersed boundaries. In sliding
         collisions, conduct recursive vector projection until the length of
-        the original vector is exhausted. In sticky collisions, just return 
-        the point of intersection.
+        the original vector is exhausted. In sticky collisions, return where
+        the material point of the element struck is in end_mesh, backed off a
+        small distance EPS on the side the agent came from, and also clear of
+        an adjacent element or noflux wall closing that side of the joint at
+        the nearer vertex.
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions). A slide reaching an
-        element's end that lies on one treats the wall as an element joined
-        to it there.
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal. A slide
+        reaching an element's end that lies on one treats the wall as an
+        element joined to it there.
 
     Returns
     -------
@@ -948,8 +956,9 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         in recursion with adjoining mesh elements, this prevents an infinite
         recursion with, e.g., mesh elements in an acute angle.
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions). In 2D, an element's
-        end lying on one is a joint between the element and the wall.
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal. In 2D, an
+        element's end lying on one is a joint between the element and the wall.
 
     Returns
     -------
@@ -1453,8 +1462,9 @@ def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
         in recursion with adjoining mesh elements, this prevents an infinite 
         recursion with, e.g., mesh elements in an acute angle.
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions). An element's end
-        lying on one is a joint between the element and the wall.
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal. An
+        element's end lying on one is a joint between the element and the wall.
 
     Returns
     -------
@@ -1941,8 +1951,9 @@ def _check_off_walls(check, startpt, endpt, walls, ib_collisions):
     exactly in a noflux wall checked a distance EPS inside it.
 
     A path lying in no wall of walls is checked as it is, with mode
-    ib_collisions. Otherwise, for each wall (dim, coord, inward) in walls
-    (see _wall_directions) with startpt[dim] == endpt[dim] == coord, the path
+    ib_collisions. Otherwise, for each wall (dim, coord, inward) in walls,
+    the plane x[dim] = coord with inward, +1 or -1, the sign along dim of its
+    inward normal, with startpt[dim] == endpt[dim] == coord, the path
     is shifted by inward*EPS along dim, where EPS = _boundary_eps(startpt,
     endpt), and checked with mode ib_collisions. The result is then:
 
@@ -2019,7 +2030,8 @@ def _ib_worker_static(arg, mesh, max_meshpt_dist, ib_collisions, walls=()):
     max_meshpt_dist : float
     ib_collisions : {'sliding', 'sticky'}
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions)
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal
 
     Returns
     -------
@@ -2051,7 +2063,8 @@ def _ib_worker_moving(arg, start_mesh, end_mesh, max_meshpt_dist, max_mov,
         maximum distance any mesh vertex moved during the step.
     ib_collisions : {'sliding', 'sticky'}
     walls : tuple of (dim, coord, inward) tuples, optional
-        the domain's noflux walls (see _wall_directions)
+        the domain's noflux walls: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal
 
     Returns
     -------
@@ -2075,7 +2088,8 @@ def make_ib_worker(shared):
         'static' -> ('static', mesh, max_meshpt_dist, ib_collisions, walls) or
         'moving' -> ('moving', start_mesh, end_mesh, max_meshpt_dist, max_mov,
         ib_collisions, walls), where walls lists the domain's noflux walls as
-        (dim, coord, inward) tuples (see _wall_directions).
+        (dim, coord, inward) tuples: each is the plane x[dim] = coord, and
+        inward, +1 or -1, is the sign along dim of its inward normal.
 
     Returns
     -------

@@ -104,8 +104,15 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
     
     :math:`\\sigma` can be provided a number of ways (see below), and can be 
     dependent on time or agent if passed in directly. This solver is only order 
-    0.5 if :math:`\\sigma` is dependent on spatial position, so this is not 
+    0.5 if :math:`\\sigma` is dependent on spatial position, so this is not
     directly supported.
+
+    When the whole swarm is stepped (positions is None) with an ode or a
+    2N-row mu, Swarm.move records the step's end velocity, the velocity rows
+    plus dt times the acceleration rows, as the Swarm's velocities. This
+    holds only if apply_agent_model returns this function's array unchanged;
+    otherwise move warns once and records the displacement over dt, as it
+    does for every other call.
 
     Parameters
     ----------
@@ -141,7 +148,9 @@ def Euler_brownian_motion(swarm, dt, positions=None, velocities=None,
         an ODE function for mu with call signature func(t,x), where t is the 
         current time and x is a 2NxD array of positions/velocities.
         It must return a 2NxD array of velocities/accelerations. See mu for
-        information on default behavior if this is not specified.
+        information on default behavior if this is not specified. When the
+        whole swarm is stepped, the velocities in x are swarm.velocities less
+        the mu this function added to them on the previous step.
     sigma : array, optional
         Brownian diffusion coefficient matrix. If None, use the 'cov' property 
         of the Swarm object, or lacking that, the 'D' property. For convenience, 

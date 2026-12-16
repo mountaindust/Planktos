@@ -511,12 +511,11 @@ def test_calc_basic_stats_agent_speed_at_initial_time_is_zero_without_flow():
 
 
 def test_calc_basic_stats_velocity_survives_a_periodic_wrap():
-    # The statistics used to finite-difference pos_history. An agent that wraps
-    # has a position difference of nearly the whole domain, which as a velocity
-    # is enormous and fictitious; the recorded velocity is the real one. This is
-    # the sharpest case of a defect that applies to every agent that collides
-    # with anything, since move() sets velocities from PRE-boundary-condition
-    # positions and apply_boundary_conditions then moves them.
+    # _calc_basic_stats reads the recorded velocity history, not differences of
+    # pos_history. Pins the defect where the statistics finite-differenced
+    # positions: an agent that wraps has a position difference of nearly the
+    # whole domain, an enormous and fictitious velocity, while its recorded
+    # velocity is the real one.
     class _Rightward(planktos.Swarm):
         def apply_agent_model(self, dt):
             return self.positions + np.array([1.0, 0.0]) * dt

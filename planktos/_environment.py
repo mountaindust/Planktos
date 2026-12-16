@@ -127,8 +127,10 @@ class Environment:
         Only applies to the flow= path; the data loaders set this themselves.
     periodic_time : True or float, optional
         for time-varying flow= data covering one cycle of time-periodic flow,
-        which then repeats indefinitely: the period, or True to infer it (see
-        FluidData). The data loaders take this argument themselves.
+        which then repeats indefinitely: the period, or True to infer it from
+        the data. The last time point may repeat the first, and is then
+        dropped, or be one time interval short of it. The data loaders take
+        this argument themselves.
     rho : float, optional
         fluid density of environment, kg/m**3 (optional, m here meaning length units).
         Auto-calculated if mu and nu are provided.
@@ -208,9 +210,10 @@ class Environment:
         specifies a mesh element, and each 1x2 or 1x3 contained in that index
         is a point in space (so, two for a line, three for a triangle). A
         moving 2D mesh is TxNx2x2, one Nx2x2 mesh per time in ibmesh_times.
-        Avoid mesh structures that intersect with a periodic boundary - behavior
-        related to this is not implemented. Assigning a mesh after tile_domain
-        raises ValueError.
+        The mesh must lie inside the domain. It may touch a noflux or zero
+        boundary, but not a periodic one. A vertex within 2**-20*L of
+        a noflux or zero boundary, on either side, is moved exactly onto it.
+        Assigning a mesh after tile_domain raises ValueError.
     max_meshpt_dist : float or None
         maximum length of a static mesh segment in ibmesh, typically determined
         automatically. This is used in search algorithms to winnow down the
@@ -1572,13 +1575,6 @@ class Environment:
             is interpolated from the last dump back to the first. VTK XML only;
             prints what it found.
 
-        Raises
-        ------
-        FileNotFoundError
-            if filename is not a file
-        ValueError
-            if grid_conv is given for a VTK XML file, or periodic_time for a
-            text grid
         '''
         self._refuse_once_tiled('load a fluid')
         self._refuse_while_recording()
@@ -1968,8 +1964,8 @@ class Environment:
         shape; any other mesh raises ValueError. A mesh loaded before any fluid
         stays 3D until a 2D fluid is assigned, which does the same.
 
-        Avoid mesh structures that intersect with a periodic boundary; behavior
-        related to this is not implemented.
+        The mesh must lie inside the domain. It may touch a noflux or zero
+        boundary, but not a periodic one.
 
         Parameters
         ----------
@@ -2024,9 +2020,8 @@ class Environment:
         to associated vertex pairs as mesh elements. See the options for method 
         below.
 
-        In all cases, avoid mesh structures that intersect with a periodic
-        boundary; behavior related to this is not implemented. The mesh is 2D,
-        so a 3D fluid already loaded raises ValueError.
+        The mesh must lie inside the domain. It may touch a noflux or zero
+        boundary, but not a periodic one.
 
         Parameters
         ----------
@@ -2388,7 +2383,8 @@ class Environment:
         applies ConvexHull triangulation to get a complete, static boundary.
         This uses Qhull through Scipy under the hood http://www.qhull.org/.
         With a fluid already loaded, the hull is fitted and translated to it as
-        read_stl_mesh_data describes.
+        read_stl_mesh_data describes. The hull must lie inside the domain. It 
+        may touch a noflux or zero boundary, but not a periodic one.
         '''
 
         self._refuse_once_tiled('change the immersed mesh')
@@ -2500,10 +2496,8 @@ class Environment:
         Raises
         ------
         ValueError
-            for a count that is not an int >= 1, for z in 2D, if the domain is
-            already tiled or the run has started (time_history is not empty),
-            or if tile_ibmesh is True and the mesh touches or crosses the
-            domain boundary along a tiled axis. Nothing is changed.
+            if the domain is already tiled or the run has started
+            (time_history is not empty). Nothing is changed.
         RuntimeError
             while recording
         '''
@@ -2737,11 +2731,6 @@ class Environment:
             or a pair (low side, high side). None gives the default: 'zero' for
             x and y, 'noflux' for z. The z entry is set in 2D too, where agents
             ignore it.
-
-        Raises
-        ------
-        NameError
-            for a condition not among the three above
         '''
 
         supprted_conds = ['zero', 'noflux', 'periodic']
@@ -2870,8 +2859,8 @@ class Environment:
             'default', each Swarm uses its own ib_condition. If None, turn off
             all interaction with immersed boundaries. In sliding collisions,
             conduct recursive vector projection until the length of the original
-            vector is exhausted. In sticky collisions, just return the point of
-            intersection.
+            vector is exhausted. In sticky collisions, an agent stays where it
+            strikes a boundary, moving with the boundary if the boundary moves.
         silent : bool, default=False
             If True, suppress printing the updated time.
         '''
@@ -3247,9 +3236,10 @@ class Environment:
             - ``'shared_props'``: the shared_props dict. Without it, restoring
               at an earlier capture resumes with the run's final shared_props.
         capture_interval : int, default=1
-            capture every *k*-th step. ``time_history``, ``pos_history`` and
-            ``vel_history`` keep only the captured states too, so the run looks
-            like one taken with a time step *k* times as long. This sets the
+            capture every *k*-th step, k >= 1. ``time_history``,
+            ``pos_history`` and ``vel_history`` keep only the captured states
+            too, so the run looks like one taken with a time step *k* times as
+            long. This sets the
             data kept, not a movie's frame rate, which ``Swarm.plot_all`` sets
             afterwards. A non-integer is truncated, with a warning.
         chunk_size : int, default=100
@@ -3282,13 +3272,6 @@ class Environment:
         RuntimeError
             if this Environment is already recording, or its fluid is
             dynamically loaded and the window has moved past the first dump
-        ValueError
-            for a ``store`` entry that is unknown or a missing
-            ``'positions'``, a ``capture_interval`` below 1, ``plot_all`` with
-            more than one swarm, or a continued archive configured differently
-            (see ``path``)
-        TypeError
-            if ``plot_all`` is not a dict
 
         Notes
         -----
@@ -3452,8 +3435,9 @@ class Environment:
 
 
     def interpolate_temporal_flow(self, t_index=None, time=None):
-        '''Interpolate the flow in time, cubically or linearly as the fluid's
-        INUM sets (see FluidData). Defaults to the current time, self.time.
+        '''Interpolate the flow in time: cubically when the fluid was loaded
+        with INUM=None, the default, and linearly otherwise. Defaults to the
+        current time, self.time.
 
         Parameters
         ----------
@@ -3728,8 +3712,13 @@ class Environment:
 
     def get_dudt(self, t_indx=None, time=None):
         '''Return the derivative of the fluid velocity with respect to time,
-        by default at the current time. See FluidData.get_dudt for how it is
-        computed under each interpolation in time.
+        by default at the current time: the derivative of the interpolation in
+        time. Under linear interpolation (INUM other than None) it is constant
+        between time points, and a time on a time point takes the slope to its
+        left, except the first, which takes the slope to its right. It is zero
+        outside the data's time range, where the velocity is held constant,
+        and for time-periodic data it is the derivative at the same phase of
+        the cycle. Time-invariant flow returns zeros, with a warning.
 
         Parameters
         ----------
@@ -3854,9 +3843,9 @@ class Environment:
             grid points can heuristically be removed from the interior of 
             immersed structures. To accomplish this, a line will be drawn from 
             each point to a domain boundary. If the number of intersections
-            is odd, the point is considered interior and masked. See grid_init 
-            for details - this argument sets the direction that the line 
-            will be drawn in (e.g. 'x1' for positive x-direction, 'y0' for 
+            is odd, the point is considered interior and masked. This
+            argument sets the direction that the line
+            will be drawn in (e.g. 'x1' for positive x-direction, 'y0' for
             negative y-direction). If None, do not perform this check and use 
             all gridpoints.
         t0 : float, default=0

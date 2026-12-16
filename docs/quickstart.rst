@@ -166,8 +166,9 @@ attach more than two mesh segments and leftover segments that do not contribute
 to the dynamics at all. Do not expect meshes resulting from this method to have 
 undergone rigorous testing, and running the method will add significant 
 computational overhead due to the need to search for collisions with each 
-additional line segment. Finally, avoid mesh structures that intersect with a 
-periodic boundary (w.r.t. agents); behavior related to this is not implemented.
+additional line segment. Finally, the mesh must lie inside the domain. It may
+touch a noflux or zero boundary (w.r.t. agents), but not a periodic one; moving
+agents raises a ValueError otherwise.
 
 Research that utilizes this framework can be seen in:  
 
@@ -192,9 +193,9 @@ in 3D but can be time-varying in 2D. They are loaded via
 IB2d/IBAMR-style vertex data (2D) or via stl file in 3D. An stl file that is a
 straight extrusion, as a 2D simulation's geometry usually is, can also be used
 with 2D fluid data: it is reduced to the outline it was extruded from.
-More (open source) formats may be considered if requested. Mesh data should never 
-intersect any of the domain boundaries. This will not be checked, but is essential
-for correct performance.
+More (open source) formats may be considered if requested. Mesh data must lie
+inside the domain, touching only noflux or zero boundaries; this is checked when
+agents move.
 
 Time-dependent fluid data, 3D especially, is often too large to hold in memory.
 Every fluid reader therefore takes an ``INUM`` argument. By default the whole

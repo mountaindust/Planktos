@@ -172,9 +172,8 @@ class FluidData:
         Raises
         ------
         ValueError
-            if INUM is not None, True or an int of at least 2; or periodic_time
-            is given for time-invariant flow or does not fit the data (see
-            ``period``)
+            if periodic_time is given for time-invariant flow or does not fit
+            the data (see ``period``)
         RuntimeError
             if an int INUM is at least the number of time points, or a subclass
             loading dynamically supplies flow_times for only part of its dumps
@@ -1450,7 +1449,8 @@ class IB2dData(FluidData):
         periodic_time : True or float, optional
             for data covering one cycle of time-periodic flow, which then
             repeats indefinitely: the period, or True to infer it from the
-            data. A last dump repeating the first is dropped. See FluidData.
+            data. The last dump may repeat the first, and is then dropped, or
+            be one dump interval short of it. Prints which it found.
 
         Raises
         ------
@@ -1771,7 +1771,8 @@ class VTK3dData(FluidData):
         periodic_time : True or float, optional
             for data covering one cycle of time-periodic flow, which then
             repeats indefinitely: the period, or True to infer it from the
-            data. A last dump repeating the first is dropped. See FluidData.
+            data. The last dump may repeat the first, and is then dropped, or
+            be one dump interval short of it. Prints which it found.
 
         Raises
         ------
@@ -2008,12 +2009,8 @@ class ComsolVTUData(FluidData):
         periodic_time : True or float, optional
             for data covering one cycle of time-periodic flow, which then
             repeats indefinitely: the period, or True to infer it from the
-            data. A last dump repeating the first is dropped. See FluidData.
-
-        Raises
-        ------
-        FileNotFoundError
-            if path is not a file
+            data. The last dump may repeat the first, and is then dropped, or
+            be one dump interval short of it. Prints which it found.
 
         Warns
         -----
@@ -2201,10 +2198,6 @@ class ComsolGridData(FluidData):
         grid_conv : float, optional
             scalar to multiply the grid by in order to convert units
 
-        Raises
-        ------
-        FileNotFoundError
-            if path is not a file
         '''
 
         self.path = path
@@ -2298,7 +2291,8 @@ class OpenFOAMData(FluidData):
         periodic_time : True or float, optional
             for data covering one cycle of time-periodic flow, which then
             repeats indefinitely: the period, or True to infer it from the
-            data. A last dump repeating the first is dropped. See FluidData.
+            data. The last dump may repeat the first, and is then dropped, or
+            be one dump interval short of it. Prints which it found.
 
         Attributes
         ----------
@@ -3160,7 +3154,8 @@ class VTKXMLData(FluidData):
         periodic_time : True or float, optional
             for data covering one cycle of time-periodic flow, which then
             repeats indefinitely: the period, or True to infer it from the
-            data. A last dump repeating the first is dropped. See FluidData.
+            data. The last dump may repeat the first, and is then dropped, or
+            be one dump interval short of it. Prints which it found.
 
         Attributes
         ----------

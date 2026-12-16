@@ -97,6 +97,21 @@ on the function. Decide first which kind you are documenting — will the reader
   must not act on one silently"*, *"jsonable() is the guarantee that it can"*.
   Do not explain away an alternative nobody would choose. Where a claim is about
   what some consumer does, read that consumer and say what it actually does.
+- **Say it in place rather than send the reader elsewhere.** When a few more
+  words would give an accurate account of the behavior, write them, instead of
+  a cross-reference that makes the user read another docstring to finish the
+  sentence. The mesh rule is the standing example: each mesh loader states it
+  in full, in two short sentences, not "as the ibmesh attribute describes". The
+  goal is accurate information that is not laborious to read, either through
+  verbosity or through needless cross-references for small amounts of
+  information. A cross-reference earns its place only when what it points to
+  is too long to repeat.
+- **A Raises list holds what is particular to the function's behavior.** Leave
+  out the routine checks that arguments or existing data meet constraints
+  already stated in the documentation, such as the immersed mesh lying inside
+  the domain. Listing those would make Raises lists longer than the
+  description, to no purpose, and such checks sit at the top of the body,
+  where they are easy to see.
 - **Never cite `docs/notes/` or `TODO.md`.** Those are working plans and are
   deletable once their work is done and vetted, so a docstring pointing at one
   rots. *Exception:* notes written to hold mathematics (e.g.

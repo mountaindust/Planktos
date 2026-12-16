@@ -273,8 +273,9 @@ class Swarm:
         * 'sliding': (default) No flux in the direction normal to the boundary; 
           any movement across the boundary will be subject to vector projection 
           onto the boundary within a given time step
-        * 'sticky': The velocity at the boundary is zero - anything that hits 
-          the boundary stops for the remainder of the time step.
+        * 'sticky': Anything that hits the boundary stays where it struck it
+          for the remainder of the time step, moving with the boundary if the
+          boundary moves.
     seed : int, optional
         Seed for random number generator
     shared_props : dictionary, optional
@@ -371,8 +372,14 @@ class Swarm:
         same as pos_history, but also includes the positions attribute as the 
         last entry in the list
     velocities : masked array, shape Nx2 (2D) or Nx3 (3D)
-        velocity of all the agents in the swarm. same masking properties as 
-        positions
+        velocity of each agent at the end of its most recent step: the end
+        velocity of a step taken by motion.Euler_brownian_motion with an ode
+        or a 2N-row mu, otherwise the displacement apply_agent_model proposed
+        divided by dt. An agent resting against an immersed boundary or a
+        noflux wall at the end of the step loses the part of that velocity
+        pressing into it, measured relative to a moving boundary; an agent
+        stopped by a sticky collision has the boundary's velocity. Before the
+        first step, the initial velocities. Same masking as positions.
     vel_history : list of masked arrays
         all previous velocity arrays are stored here. to get their corresponding 
         times, check the time_history attribute of the Swarm's Environment.
@@ -380,16 +387,17 @@ class Swarm:
         same as vel_history, but also includes the velocities attribute as the 
         last entry in the list
     accelerations : masked array, shape Nx2 (2D) or Nx3 (3D)
-        accelerations of all the agents in the swarm. same masking properties as 
-        positions
+        the change in velocities over each agent's most recent step, divided
+        by dt; zero before the first step. Same masking as positions.
     ib_collision_idx : 1D array of int with length equal to the swarm size
-        For each agent, the index of the mesh element that the agent collided with
-        in the most recent time it moved. -1 if no collision.
+        For each agent, the index of the first mesh element it struck during
+        its most recent step, -1 if none.
     props : pandas DataFrame
         Pandas dataframe of individual agent properties that vary between agents. 
         This is the method by which individual variation among the agents should 
         be specified. A column named 'angle' sets the 2D heading markers in
-        plots, as described for the props parameter.
+        plots: at the present, and at past times too when store_prop_history
+        is True (otherwise past headings come from velocity).
     props_history : List of past Pandas DataFrames or None
         If not None, this list records individual agent attributes at all 
         previous points in time corresponding to the time_history attribute of 
@@ -1104,11 +1112,11 @@ class Swarm:
             length of time step to move all agents
         ib_collisions : {None, 'default', 'sliding', 'sticky'}
             Boundary condition for immersed boundaries. If 'default', use the 
-            default found in self.ib_condition. If None, turn off all 
-            interaction with immersed boundaries. In sliding collisions, 
-            conduct recursive vector projection until the length of the original 
-            vector is exhausted. In sticky collisions, just return the point of 
-            intersection.
+            default found in self.ib_condition. If None, turn off all
+            interaction with immersed boundaries. In sliding collisions,
+            conduct recursive vector projection until the length of the original
+            vector is exhausted. In sticky collisions, an agent stays where it
+            strikes a boundary, moving with the boundary if the boundary moves.
         update_time : bool, default=True
             whether or not to update the Environment's time by dt. There is no
             reason for a user to pass False, and while recording it warns,
@@ -1469,13 +1477,15 @@ class Swarm:
         rows as agents arrive, including rows whose agents have since left.
 
         Nothing checks that a position is outside an immersed structure. While
-        the Environment is recording, call this from after_move (see
-        :meth:`retire`).
+        the Environment is recording, call this from after_move: the archive
+        keeps the state each time step ends in, so a change made between steps
+        reaches the archive one capture later than pos_history.
 
         Parameters
         ----------
         idx : int, slice, or array of int or bool
-            the agents to release; each must be out of the domain
+            the agents to release, each named once; each must be out of the
+            domain
         positions : array
             (n, D) positions for the n agents idx names, inside the domain
         velocities : array, optional
@@ -1484,10 +1494,6 @@ class Swarm:
 
         Raises
         ------
-        ValueError
-            if an agent idx names is already in the domain, a position lies
-            outside the domain, an array's shape does not match idx, or idx
-            names an agent twice
         RuntimeError
             if called from apply_agent_model, since the positions it returns
             are assigned afterwards and would overwrite the release
@@ -1722,12 +1728,12 @@ class Swarm:
 
     def calc_re(self, u, diam=None):
         '''Calculate and return the Reynolds number as experienced by a swarm 
-        with characteristic length 'diam' in a fluid moving with velocity u. All 
-        other parameters will be pulled from the Environment's attributes. 
-        
-        If diam is not specified, this method will look for it in the 
+        with characteristic length 'diam' in a fluid moving with velocity u.
+        The viscosity comes from the Environment: its rho and mu, or else nu.
+
+        If diam is not specified, this method will look for it in the
         shared_props dictionary of this Swarm.
-        
+
         Parameters
         ----------
         u : float
@@ -1739,12 +1745,6 @@ class Swarm:
         -------
         float
             Reynolds number
-
-        Raises
-        ------
-        RuntimeError
-            if diam is neither given nor in shared_props, or the Environment
-            has neither rho and mu nor nu
         '''
 
         if diam is None:
@@ -1761,45 +1761,39 @@ class Swarm:
 
 
     def apply_boundary_conditions(self, dt, ib_collisions='sliding'):
-        '''Apply boundary conditions to self.positions.
-        
-        There is no reason for a user to call this method directly; it is 
-        automatically called by self.move after updating agent positions 
+        '''Apply boundary conditions to the step the agents just proposed.
+
+        There is no reason for a user to call this method directly; it is
+        automatically called by self.move after updating agent positions
         according to the algorithm found in self.apply_agent_model.
 
-        This method compares current agent positions (self.positions) to the
-        positions the agents started this time step from (self._prev_positions,
-        set by whichever loop just moved them) in order to
-        first: determine if the agent collided with any immersed structures and
-        if so, to update self.positions using a sliding collision algorithm 
-        based on vector projection and second: assess whether or not any agents 
-        exited the domain and if so, update their positions based on the 
-        boundary conditions as specified in the environment class (self.envir).
-
-        For noflux boundary conditions such sliding projections are really simple 
-        (since the domain is just a box), so we just do them directly/manually
-        instead of folding them into the far more complex, recursive algorithm 
-        used for internal mesh structures. Periodic boundary conditions will
-        recursively check for immersed boundary crossings after each crossing
-        of the domain boundary.
+        Each agent's step runs from where it started (self._prev_positions,
+        set by whichever loop just moved the agents) to self.positions. The
+        step is first checked against the immersed mesh. Then each agent that
+        left the domain is handled at the edge it crossed first, as
+        Environment.bndry sets: masked at a zero boundary, put on the wall at
+        a noflux boundary, or wrapped at a periodic one. The part of the step
+        after a noflux or periodic crossing is checked against the mesh again,
+        and the agent handled again if that carries it out of the domain.
 
         Then it sets velocities and accelerations. An agent resting against an
         immersed boundary or a noflux wall at the end of the step keeps its
         velocity's tangential part and loses the part pressing into the
         boundary, measured relative to a moving boundary; one stopped by a
-        sticky collision takes the boundary's velocity. accelerations is the
-        change in velocities over the step, divided by dt, for every agent.
+        sticky collision takes the boundary's velocity. Every other agent keeps
+        the velocity the step left in velocities. accelerations is the change
+        in velocities over the step, divided by dt, for every agent.
 
         Parameters
         ----------
         dt : float
-            Length of current time step.
+            Length of the step just taken, which also sets accelerations.
         ib_collisions : {None, 'sliding' (default), 'sticky'}
-            Type of interaction with immersed boundaries. If None, turn off all 
-            interaction with immersed boundaries. In sliding collisions, 
-            conduct recursive vector projection until the length of the original 
-            vector is exhausted. In sticky collisions, just return the point of 
-            intersection.
+            Type of interaction with immersed boundaries. If None, turn off all
+            interaction with immersed boundaries. In sliding collisions,
+            conduct recursive vector projection until the length of the original
+            vector is exhausted. In sticky collisions, an agent stays where it
+            strikes a boundary, moving with the boundary if the boundary moves.
         '''
 
         # The step's free displacement w = P1 - P0, the motion the agent model
@@ -1898,7 +1892,8 @@ class Swarm:
         -------
         tuple (new_loc, contact, mesh_idx)
             the worker's result, unapplied: contact is None when the piece made
-            no contact (see _ibc.apply_internal_static_BC)
+            no contact, and otherwise the pair (mesh contacts at new_loc,
+            stuck), with element index None for a noflux wall
         '''
 
         if shared[0] == 'static':
@@ -1921,7 +1916,8 @@ class Swarm:
         is cheap; for a moving mesh it interpolates the mesh at the start and end
         of the step and computes the max inter-vertex distance and the max vertex
         displacement once for the whole swarm. walls lists the domain's noflux
-        walls as (dim, coord, inward) tuples (see _ibc._wall_directions).
+        walls as (dim, coord, inward) tuples: each is the plane x[dim] = coord,
+        and inward, +1 or -1, is the sign along dim of its inward normal.
 
         Parameters
         ----------
