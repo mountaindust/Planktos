@@ -40,13 +40,16 @@ boundary, where the mesh geometry changes every time step. Instead, we read the
 Lagrangian point data directly: read_IB2d_mesh_data is pointed at the data
 *directory* and given the same dt and print_dump as the fluid, so it can load
 the sequence of lagsPts.####.vtk dumps as a time-varying mesh. By default,
-consecutive Lagrangian points are connected by mesh segments; brk_idx_list lets
-you break specific connections that would otherwise join the wrong points (here,
-index 241). See the read_IB2d_mesh_data docstring for brk_idx_list, add_idx_list,
-and the other options. ::
+consecutive Lagrangian points are connected by mesh segments; brk_idx_list lists
+the points (counting from 1) that should not be joined to the next one. In this
+dataset points 1-241 are the bell, followed by 17 tentacles of 185 points each,
+so the list holds the last point of the bell and of every tentacle but the last:
+241, 426, 611, ..., 3201. See the read_IB2d_mesh_data docstring for brk_idx_list,
+add_idx_list, and the other options. ::
 
+    brk_idx_list = [241] + list(range(426, 3386, 185))
     envir.read_IB2d_mesh_data('ib2d_jellyfish_data', dt=1.25e-5, print_dump=1600,
-                              brk_idx_list=[241])
+                              brk_idx_list=brk_idx_list)
 
 Defining sticky, self-removing agents
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

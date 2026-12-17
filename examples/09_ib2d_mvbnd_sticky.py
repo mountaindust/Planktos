@@ -38,9 +38,14 @@ if __name__ == '__main__':
     #In the 06_ib2d_ibmesh we read in the vertex data to get an immersed mesh. 
     #   This approach does not work for moving boundaries, 
     #   so we will read in the lag points data instead.
-    #   We also need to manually remove any indices corresponding to lag points which are connected to wrong points. 
+    #   Consecutive lag points are joined by mesh segments, so we must break the joins
+    #   between separate pieces of the structure. Here points 1-241 are the bell,
+    #   followed by 17 tentacles of 185 points each. brk_idx_list lists the last point
+    #   of each piece (counting from 1), so that it is not joined to the first point
+    #   of the next: 241 for the bell, then 426, 611, ..., 3201 for the tentacles.
     #   See the docstring of Environment.read_IB2d_mesh_data for more detail about brk_idx_list and other options.
-    envir.read_IB2d_mesh_data('ib2d_jellyfish_data', dt=1.25e-5  , print_dump=1600, brk_idx_list=[241])
+    brk_idx_list = [241] + list(range(426, 3386, 185))
+    envir.read_IB2d_mesh_data('ib2d_jellyfish_data', dt=1.25e-5  , print_dump=1600, brk_idx_list=brk_idx_list)
 
     # In this example, we are going to create agents that stick to immersed
     #   boundaries (jellyfish) whenever they come in contact, and then remove those agents!
