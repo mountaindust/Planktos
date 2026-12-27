@@ -284,6 +284,14 @@ def test_rk45_tolerance_kwargs_passed_to_solver():
     assert abs(tight[0, 0] - exact) < abs(loose[0, 0] - exact)
 
 
+@pytest.mark.parametrize('t_eval', [None, [2.0]])
+def test_rk45_reports_failed_integration(t_eval):
+    # y' = y**2, y(0) = 1 blows up at t = 1. The solver stops before
+    # t = 2, leaving either a partial solution or no requested samples.
+    with pytest.raises(RuntimeError, match='step size'):
+        motion.RK45(lambda t, y: y**2, 0.0, np.ones((1, 1)), 2.0, t_eval=t_eval)
+
+
 def test_rk45_rejects_non_2d_initial_state():
     with pytest.raises(TypeError):
         motion.RK45(lambda t, x: x, 0.0, np.array([1.0, 2.0]), 1.0)
