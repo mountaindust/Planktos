@@ -2396,7 +2396,7 @@ class Environment:
         if filename.strip()[-4:] == '.vtk':
             points, bounds = _dataio.read_vtk_Unstructured_Grid_Points(filename)
         elif filename.strip()[-7:] == '.vertex':
-            points = _dataio.read_IB2d_vertices(filename)
+            points = _dataio.read_IB_vertices(filename)
         else:
             raise RuntimeError("File extension for {} not recognized.".format(filename))
 

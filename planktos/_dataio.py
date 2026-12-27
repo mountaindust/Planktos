@@ -1327,7 +1327,7 @@ def read_stl_mesh(filename, unit_conv=None):
 
 def read_IB2d_vertices(filename):
     '''Import a Lagrangian mesh from an IB2d ascii vertex file.
-    
+
     Parameters
     ----------
     filename : string
@@ -1338,13 +1338,22 @@ def read_IB2d_vertices(filename):
     array
         Nx2 array of 2D vertices
     '''
+    return read_IB_vertices(filename, usecols=(0, 1))
+
+
+def read_IB_vertices(filename, usecols=None):
+    '''Read a vertex count followed by one row of coordinates per vertex.
+
+    By default, keep both coordinates for 2D files and all three for 3D files.
+    IB2d uses only the first two columns, even if a third column is present.
+    '''
     with open(filename) as f:
         number_of_vertices = int(f.readline())
-        vertices = np.zeros((number_of_vertices,2))
-        for n, line in enumerate(f):
-            vertex_str = line.split()
-            vertices[n,:] = (float(vertex_str[0]), float(vertex_str[1]))
-    assert number_of_vertices == n+1, "Mismatch btwn stated and actual number of vertices in file."
+        vertices = np.loadtxt(f, usecols=usecols, ndmin=2)
+    if len(vertices) != number_of_vertices:
+        raise ValueError('Vertex count does not match the number of rows in the file.')
+    if vertices.shape[1] not in (2, 3):
+        raise ValueError('Expected two or three coordinates per vertex.')
 
     return vertices
 
