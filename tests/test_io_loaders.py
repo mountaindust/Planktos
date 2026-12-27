@@ -1248,6 +1248,41 @@ def test_openfoam_a_changed_patch_cell_count_raises_on_any_dump(tmp_path):
 #            static immersed boundary import (committed fixture)              #
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.parametrize('with_flow', [False, True])
+def test_vertex_hull_keeps_all_three_coordinates(tmp_path, with_flow):
+    path = tmp_path / 'tetrahedron.vertex'
+    path.write_text('4\n1 2 3\n2 2 3\n1 3 3\n1 2 4\n')
+    flow = [np.zeros((4, 4, 4)) for _ in range(3)] if with_flow else None
+    envir = planktos.Environment(Lx=6, Ly=6, Lz=6, flow=flow)
+    if with_flow:
+        envir.flow.fluid_domain_LLC = (1., 2., 3.)
+
+    envir.read_3D_vertex_data_to_convex_hull(str(path))
+
+    assert envir.ibmesh.shape == (4, 3, 3)
+    corners = np.unique(envir.ibmesh.reshape(-1, 3), axis=0)
+    expected = np.array([[0, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 0]])
+    if not with_flow:
+        expected += [1, 2, 3]
+    np.testing.assert_array_equal(corners, expected)
+    assert envir.max_meshpt_dist == pytest.approx(np.sqrt(2))
+
+
+def test_ib2d_vertex_import_still_uses_only_xy(tmp_path):
+    path = tmp_path / 'points.vertex'
+    path.write_text('3\n1 1 4\n2 1 5\n2 2 6\n')
+    envir = planktos.Environment(Lx=4, Ly=4)
+    envir.read_IB2d_mesh_data(str(path), method='adjacent')
+    np.testing.assert_array_equal(envir.ibmesh, [[[1, 1], [2, 1]], [[2, 1], [2, 2]]])
+
+
+def test_vertex_count_must_match_the_file(tmp_path):
+    path = tmp_path / 'short.vertex'
+    path.write_text('4\n1 1 0\n2 1 0\n2 2 0\n')
+    with pytest.raises(ValueError, match='Vertex count'):
+        _dataio.read_IB_vertices(path)
+
+
 def test_static_vertex_import_adjacent():
     # Square corners; 'adjacent' connects successive vertices -> 3 open segments.
     envir = planktos.Environment(Lx=10, Ly=10)
