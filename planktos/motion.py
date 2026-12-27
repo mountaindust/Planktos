@@ -70,6 +70,11 @@ def RK45(fun, t0, y0, tf, **kwargs):
         y : ndarray with shape matching y0
             new state at time tf
 
+    Raises
+    ------
+    RuntimeError
+        If solve_ivp reports that the integration failed.
+
     References
     ----------
     .. [1] Dormand, J.R., Prince, P.J. (1980). A family of embedded Runge-Kutta 
@@ -82,6 +87,9 @@ def RK45(fun, t0, y0, tf, **kwargs):
     vecfun = lambda t,x: fun(t,x.reshape(N,D)).flatten()
 
     result = solve_ivp(vecfun, (t0, tf), y0.flatten(), vectorized=False, **kwargs)
+
+    if not result.success:
+        raise RuntimeError(f'RK45 integration failed: {result.message}')
 
     return result.y[:,-1].reshape(N,D)
 
