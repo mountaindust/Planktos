@@ -841,6 +841,9 @@ class RunArchive:
 
         envir = self._restore_environment()
         swarms = []
+        # Recorded positions may include agents that left the domain or
+        #   tiles the caller still needs to restore.
+        envir._restoring_swarms = True
         for entry in self._entries:
             if entry['first_capture'] > j:
                 warnings.warn(
@@ -852,6 +855,7 @@ class RunArchive:
                 continue
             swarms.append(self._restore_swarm(envir, entry['index'], history,
                                               j, at_capture))
+        del envir._restoring_swarms
         # Capture j is full_pos_history[j], so the capture rebuilt at is the
         #   present and everything before it is history. Both lists must come
         #   out the same length or every frame a plot draws is misaligned,

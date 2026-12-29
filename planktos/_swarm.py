@@ -266,6 +266,9 @@ class Swarm:
         * 2D array: All positions as specified. Shape of array should be NxD, 
           where N is the number of agents and D is spatial dimension. In this 
           case, swarm_size is ignored.
+
+        Explicit positions outside the domain [0, L] raise a warning and
+        are left unchanged.
     ib_condition : {None, 'sliding' (default), 'sticky'}
         Boundary condition for immersed boundaries
 
@@ -582,6 +585,15 @@ class Swarm:
             else:
                 for ii in range(len(self.envir.L)):
                     self.positions[:,ii] = init[ii]
+
+            if not getattr(self.envir, '_restoring_swarms', False):
+                outside = (self.positions < 0) | (self.positions > self.envir.L)
+                n_outside = outside.any(axis=1).sum()
+                if n_outside:
+                    warnings.warn(
+                        'Swarm initialized with {} of {} agents outside the '
+                        'domain [0, L] (L={}).'.format(n_outside, self.N, self.envir.L),
+                        UserWarning, stacklevel=2)
 
         # Due to overloading of the __setattr__ method below, positions, velocities, 
         #   and accelerations should always have a hard mask automatically.

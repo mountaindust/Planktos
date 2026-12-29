@@ -1167,6 +1167,7 @@ def test_restoring_a_tiled_run_whose_fluid_was_arrays_leaves_it_untiled(
     path = tmp_path / 'run'
     with envir.record(str(path), fluid=None):
         swrm.move(0.05, silent=True)
-    with pytest.warns(UserWarning, match=r'tiled \(3, 2\), and has not been '):
+    with pytest.warns(UserWarning, match=r'tiled \(3, 2\), and has not been ') as caught:
         rebuilt, _ = planktos.load_run(str(path)).restore()
+    assert not any('outside the domain' in str(w.message) for w in caught)
     assert rebuilt.tiling == (1, 1) and rebuilt.L == [1.0, 0.5]
