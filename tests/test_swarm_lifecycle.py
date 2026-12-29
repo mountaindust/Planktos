@@ -42,6 +42,31 @@ def _pa_swarm(envir, init, drift):
     return swrm
 
 
+def test_warns_when_all_agents_start_outside_the_domain():
+    with pytest.warns(UserWarning, match='3 of 3 agents outside the domain') as caught:
+        swrm = _envir('zero').add_swarm(3, init=(-0.1, 0.5))
+    assert len(caught) == 1
+    np.testing.assert_array_equal(swrm.positions, [[-0.1, 0.5]] * 3)
+    assert not ma.getmaskarray(swrm.positions).any()
+
+
+def test_initial_bounds_warning_counts_agents_on_any_axis_once():
+    envir = planktos.Environment(Lx=1., Ly=2., Lz=3.)
+    init = np.array([[0., 2., 3.], [1., 0., 0.], [0., 0., 3.1], [-1., 3., 1.]])
+    with pytest.warns(UserWarning, match='2 of 4 agents outside the domain') as caught:
+        swrm = planktos.Swarm(envir=envir, init=init)
+    assert len(caught) == 1
+    np.testing.assert_array_equal(swrm.positions, init)
+
+
+@pytest.mark.filterwarnings('error::UserWarning')
+def test_initial_bounds_allow_domain_edges_and_ignore_masked_agents():
+    init = ma.array([[0., 1.], [1., 0.], [1.2, 0.5]],
+                    mask=[[False, False], [False, False], [True, True]])
+    swrm = planktos.Swarm(envir=_envir('zero'), init=init)
+    np.testing.assert_array_equal(swrm.positions.mask, init.mask)
+
+
 # --------------------------------------------------------------------------- #
 #                          history bookkeeping                                #
 # --------------------------------------------------------------------------- #

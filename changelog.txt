@@ -20,6 +20,7 @@
 - Bug fix: ib_collision_idx missed a mesh collision made before a domain-edge crossing in the same step.
 - A mesh outside the domain, or reaching a periodic boundary, now raises ValueError when agents move.
 - Bug fix: example 09's jellyfish mesh joined the tip of each tentacle to the base of the next.
+- Swarm warns when agents start outside the domain and reports how many are affected.
 - other minor bug fixes
 
 1.1.0

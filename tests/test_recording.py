@@ -193,15 +193,15 @@ def test_move_swarms_captures_once_per_step_not_once_per_swarm(tmp_path):
 
 
 def test_a_masked_agent_is_recorded_as_masked(tmp_path):
-    envir = _envir(L=1.0)
+    envir = _envir(L=3.0)
     swrm = _swarm(envir, n=3, mu=(2.0, 0.0))
-    swrm.positions[0] = [0.95, 0.5]
+    swrm.positions[0] = [2.95, 0.5]
     with envir.record(tmp_path / 'run') as rec:
         for _ in range(2):
             swrm.move(0.1, silent=True)
     mask = _chunks(rec.path / 'agents', 'swarm00_mask_*.npy')
     assert not mask[0].any(), 'nobody had left at t0'
-    assert mask[-1, 0], 'the agent that left the domain is not marked'
+    assert mask[-1].tolist() == [True, False, False]
 
 
 def test_the_fingerprint_matches_the_environment_that_wrote_it(tmp_path):
@@ -1060,6 +1060,21 @@ def test_writing_a_checkpoint_leaves_nothing_partial_behind(tmp_path):
 # The three failure modes are meant to read differently: a fluid that cannot be
 # replayed is an error, an unimportable Swarm class is an error, and a lost
 # plot_structs is a warning.
+
+@pytest.mark.parametrize('capture', [None, -1])
+@pytest.mark.filterwarnings('error::UserWarning')
+def test_restore_does_not_warn_about_agents_that_left_the_domain(tmp_path, capture):
+    envir = planktos.Environment(Lx=3., Ly=3.)
+    swrm = _swarm(envir, n=1, mu=(2., 0.))
+    with envir.record(tmp_path / 'run') as rec:
+        swrm.move(1., silent=True)
+    assert ma.getmaskarray(swrm.positions).all()
+    with planktos.load_run(rec.path) as run:
+        rebuilt, (restored,) = run.restore(capture=capture)
+    assert ma.getmaskarray(restored.positions).all()
+    with pytest.warns(UserWarning, match='outside the domain'):
+        rebuilt.add_swarm(2, init=(4., 0.))
+
 
 def test_restore_rebuilds_the_environment_from_provenance(tmp_path):
     envir = planktos.Environment(Lx=8.0, Ly=6.0, rho=1000, mu=0.001,
