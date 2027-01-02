@@ -347,3 +347,116 @@ def test_sticky_hit_just_short_of_a_concave_fold_does_not_penetrate(phi):
     assert idx == 0
     for k, n in enumerate(normals):
         assert np.dot(newend - V, n) > 0, f'on the solid side of face {k}'
+
+
+# --------------------------------------------------------------------------- #
+#            sliding along a 3D concave fold (issue #78)                      #
+# --------------------------------------------------------------------------- #
+
+def _valley(x0=1., x1=9.):
+    '''A valley along y = z = 5, x in [x0, x1]: plane A (z = y, y >= 5) and
+    plane B (z = 10 - y, y <= 5), two triangles each. Returns the (4,3,3) mesh,
+    a point on the fold line, and each plane's unit normal into the free wedge.
+    '''
+    A = [[x0, 5., 5.], [x1, 5., 5.], [x1, 7., 7.], [x0, 7., 7.]]
+    B = [[x0, 3., 7.], [x1, 3., 7.], [x1, 5., 5.], [x0, 5., 5.]]
+    mesh = np.array([[A[0], A[1], A[2]], [A[0], A[2], A[3]],
+                     [B[0], B[1], B[2]], [B[0], B[2], B[3]]], float)
+    s = np.sqrt(0.5)
+    normals = np.array([[0., -s, s], [0., s, s]])
+    return mesh, np.array([x0, 5., 5.]), normals
+
+
+@pytest.mark.parametrize('start, end, expected_x', [
+    ([2., 5.5, 6.], [8., 5.5, 4.], 8.),     # issue #78 reproduction (+x)
+    ([8., 5.5, 6.], [2., 5.5, 4.], 2.),     # opposite direction (-x)
+])
+def test_concave_fold_slides_along_shared_edge(start, end, expected_x):
+    '''An agent that reaches a concave fold and cannot advance up the
+    adjacent triangle continues sliding along the shared edge for its
+    remaining movement, ending EPS clear of both faces.'''
+    mesh, V, normals = _valley()
+    start, end = np.array(start), np.array(end)
+    eps = _ibc._boundary_eps(start, end, mesh)
+
+    newend, contact, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    assert np.allclose(newend, [expected_x, 5., 5.], atol=POS_ATOL)
+    _assert_EPS_clear(newend, V, normals, eps)
+    contacts, stuck = contact
+    assert not stuck
+    assert len(contacts) == 2
+
+
+@pytest.mark.parametrize('angles', [
+    (0.0, 0.0, 0.0),
+    (0.37, 0.51, 0.83),
+    (0.123, 0.456, 0.789),
+])
+def test_concave_fold_slide_continues_across_tiled_valley(angles):
+    '''A fold slide that reaches the shared edge's endpoint where the valley
+    continues onto another pair of triangles continues along the next fold
+    segment without slipping through the seam.'''
+    m1, V, normals = _valley(1., 5.)
+    m2, _, _ = _valley(5., 9.)
+    mesh = np.concatenate([m1, m2])
+    a1, a2, a3 = angles
+    Rx = np.array([[1., 0., 0.], [0., np.cos(a1), -np.sin(a1)],
+                   [0., np.sin(a1), np.cos(a1)]])
+    Ry = np.array([[np.cos(a2), 0., np.sin(a2)], [0., 1., 0.],
+                   [-np.sin(a2), 0., np.cos(a2)]])
+    Rz = np.array([[np.cos(a3), -np.sin(a3), 0.],
+                   [np.sin(a3), np.cos(a3), 0.], [0., 0., 1.]])
+    R = Rz @ Ry @ Rx
+    mesh_r = mesh @ R.T
+    start = np.array([1.5, 5.2, 5.8]) @ R.T
+    end = np.array([7.5, 5.2, 3.8]) @ R.T
+    eps = _ibc._boundary_eps(start, end, mesh_r)
+
+    newend, contact, _ = h.call_static(start, end, mesh_r)
+
+    assert np.allclose(newend @ R, [7.5, 5., 5.], atol=POS_ATOL)
+    _assert_EPS_clear(newend, V @ R.T, normals @ R.T, eps)
+    assert len(contact[0]) == 2
+
+
+def test_concave_fold_slide_leaves_mesh_at_open_end():
+    '''When a fold slide reaches the open end of the valley, the agent leaves
+    the mesh and travels along its remaining free movement.'''
+    mesh, _, _ = _valley(1., 5.)
+    start, end = np.array([1.5, 5.2, 5.8]), np.array([7.5, 5.2, 3.8])
+
+    newend, contact, idx = h.call_static(start, end, mesh)
+
+    assert idx == 0
+    assert np.allclose(newend, [7.5, 5., 5. - 5./6.], atol=POS_ATOL)
+    assert contact == ([], False)
+
+
+def test_concave_fold_slide_stops_at_blocking_corner():
+    '''When a fold slide reaches a vertex where a third face closes the wedge,
+    the agent stops at the corner, EPS from all three faces.'''
+    start, end = np.array([4., 4., 5.5]), np.array([6., 6., 4.5])
+    eps = _ibc._boundary_eps(start, end, _BOX)
+
+    newend, contact, idx = h.call_static(start, end, _BOX)
+
+    assert idx == 0
+    assert np.linalg.norm(newend - _C) < POS_ATOL
+    _assert_EPS_clear(newend, np.array(_C), _BOX_NORMALS, eps)
+    assert len(contact[0]) == 3
+
+
+def test_concave_fold_slide_ending_near_corner_clears_all_three_faces():
+    '''A fold slide ending 0.5 EPS short of a three-face corner ends EPS from
+    all three faces.'''
+    start, end = np.array([4., 4.5, 5.5]), np.array([6., 4.9999995, 4.5])
+    eps = _ibc._boundary_eps(start, end, _BOX)
+
+    newend, contact, idx = h.call_static(start, end, _BOX)
+
+    assert idx == 0
+    assert np.linalg.norm(newend - _C) < POS_ATOL
+    _assert_EPS_clear(newend, np.array(_C), _BOX_NORMALS, eps)
+    assert len(contact[0]) == 3
