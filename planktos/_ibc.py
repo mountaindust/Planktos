@@ -1229,12 +1229,8 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
                 #   edge. Where a candidate's third vertex sits *along* the edge
                 #   is free to vary without changing the dihedral at all, and
                 #   must not be allowed to influence which candidate is chosen.
-                if idx_edge == 0:
-                    e_vec = Q1 - Q0
-                elif idx_edge == 1:
-                    e_vec = Q2 - Q1
-                else:
-                    e_vec = Q0 - Q2
+                E0, E1 = ((Q0, Q1), (Q1, Q2), (Q2, Q0))[idx_edge]
+                e_vec = E1 - E0
                 e_hat = e_vec/np.linalg.norm(e_vec)
                 adj_vec = adj_vec - np.outer(adj_vec @ e_hat, e_hat)
                 rank_vec = proj_vec_u - np.dot(proj_vec_u, e_hat)*e_hat
@@ -1330,7 +1326,9 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
                             contacts.append((adj_idx, n_adj))
                     return point, contacts
                 elif DIM == 3:
-                    return _clear_of_mesh_3D(x_edge, Q_norm_u, mesh, idx, EPS)
+                    return _slide_along_fold_3D(
+                        vec, x_edge, t_edge, E0, E1, e_hat, Q_norm_u, mesh,
+                        idx, max_meshpt_dist, EPS, walls)
             # Otherwise, slide on adjacent mesh element. An agent advancing
             #   along a wall leaves the element by the section "No
             #   intersection with adjacent element" below, and the domain pass
@@ -1390,30 +1388,8 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         #   outside the boundary. Spelled "not t_edge > 0" so a NaN stops too.
         if not t_edge > 0: return newstartpt, [(idx, Q_norm_u)]
         newendpt = newstartpt + (1-t_edge)*vec
-        # recursion on prev. eligible mesh elements and treating t_edge
-        #   as the start time. Only look for intersections with subset
-        #   of full eligible mesh.
-        close_mesh, _ = _get_eligible_static_mesh_elements(newstartpt,
-                                                           newendpt, mesh, 
-                                                           max_meshpt_dist*2/3)
-        if DIM == 2:
-            intersection_n = _geom.seg_intersect_2D(newstartpt, newendpt,
-                                                    close_mesh[:,0,:], 
-                                                    close_mesh[:,1,:])
-        elif DIM == 3:
-            intersection_n = _geom.seg_intersect_3D_triangles(newstartpt, newendpt,
-                            close_mesh[:,0,:], close_mesh[:,1,:], close_mesh[:,2,:])
-        if intersection_n is None:
-            # Left the mesh: the agent rests against nothing.
-            return newendpt, []
-        else:
-            # Get idx in intersection_n to match full mesh instead of close_mesh
-            elem = close_mesh[intersection_n[-1]]
-            idx_n = np.argwhere((elem == mesh).all(axis=(1,2)))[0,0]
-            intersection_n = (*intersection_n[:-1], idx_n)
-            return _project_and_slide_static(newstartpt, newendpt,
-                                             intersection_n, mesh,
-                                             max_meshpt_dist, walls=walls)
+        return _continue_after_exit_static(
+            newstartpt, newendpt, mesh, max_meshpt_dist, walls)
     else:
         # Ended on mesh element
         # Perturb back toward where the agent came from, clear of the joint at
@@ -1422,6 +1398,143 @@ def _project_and_slide_static(startpt, endpt, intersection, mesh,
         if DIM == 2:
             return _clear_of_mesh(slide_pt, Q_norm_u, mesh, idx, EPS, walls)
         return _clear_of_mesh_3D(slide_pt, Q_norm_u, mesh, idx, EPS)
+
+
+def _tri_seam_intersect_3D(P0, P1, tris, tol=1e-12):
+    '''First intersection of segment P0 -> P1 with 3D triangles tris, accepting
+    hits on or within barycentric tolerance tol of an edge.
+
+    tris has shape (N, 3, 3). Used at a fold vertex where P0 -> P1 can cross
+    a continuation pair along their shared edge and miss exact zero-tolerance
+    barycentric bounds by floating-point roundoff. When the accepted hit has
+    a negative barycentric coordinate in [-tol, 0), the returned point is
+    clamped onto the triangle and shifted 1e-12 toward its centroid so a
+    subsequent 2D exit test sees a crossing.
+
+    Returns None when no triangle in tris is hit, otherwise the 6-tuple
+    (x, s_I, Q0, Q1, Q2, idx) matching _geom.seg_intersect_3D_triangles.
+    '''
+    Q0, Q1, Q2 = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
+    Q1Q0 = Q1 - Q0
+    Q2Q0 = Q2 - Q0
+    n_list = np.cross(Q1Q0, Q2Q0)
+    u = P1 - P0
+    s_I_list = _geom.seg_intersect_3D_plane(u, n_list, Q0 - P0)
+    best = None
+    for i, s_I in enumerate(s_I_list):
+        if s_I == -1 or (best is not None and s_I >= best[1]):
+            continue
+        n_len = np.linalg.norm(n_list[i])
+        if not n_len > 0:
+            continue
+        cross_pt = P0 + s_I*u
+        normal = n_list[i]/n_len
+        A_dbl = np.dot(n_list[i], normal)
+        Q0Pt = cross_pt - Q0[i]
+        c0 = np.dot(np.cross(Q0Pt, Q2Q0[i]), normal)/A_dbl
+        c1 = np.dot(np.cross(Q1Q0[i], Q0Pt), normal)/A_dbl
+        c2 = 1.0 - c0 - c1
+        coords = np.array([c0, c1, c2])
+        if np.all(coords >= -tol):
+            if coords.min() < 0:
+                c = np.maximum(coords, 0.0)
+                c /= c.sum()
+                c = (1.0 - 1e-12)*c + 1e-12/3.0
+                cross_pt = c[2]*Q0[i] + c[0]*Q1[i] + c[1]*Q2[i]
+            best = (cross_pt, float(s_I), Q0[i], Q1[i], Q2[i], i)
+    return best
+
+
+def _continue_after_exit_static(newstartpt, newendpt, mesh, max_meshpt_dist,
+                                walls, seam_vertex=None, seam_edge=None):
+    '''Continue static-mesh collision resolution from newstartpt toward
+    newendpt after an agent leaves an element or fold edge.
+
+    Searches eligible elements of mesh along newstartpt -> newendpt. When
+    seam_vertex and seam_edge = (E0, E1) are given and the exact 3D triangle
+    check finds no hit, triangles in the eligible subset that meet
+    seam_vertex without sharing (E0, E1) are re-checked with _tri_seam_intersect_3D.
+    Returns (newendpt, []) when nothing is hit, otherwise recurses into
+    _project_and_slide_static.
+    '''
+    DIM = len(newstartpt)
+    close_mesh, _ = _get_eligible_static_mesh_elements(
+        newstartpt, newendpt, mesh, max_meshpt_dist*2/3)
+    if len(close_mesh) == 0:
+        return newendpt, []
+    if DIM == 2:
+        intersection_n = _geom.seg_intersect_2D(
+            newstartpt, newendpt, close_mesh[:, 0, :], close_mesh[:, 1, :])
+    else:
+        intersection_n = _geom.seg_intersect_3D_triangles(
+            newstartpt, newendpt,
+            close_mesh[:, 0, :], close_mesh[:, 1, :], close_mesh[:, 2, :])
+        if intersection_n is None and seam_vertex is not None:
+            E0, E1 = seam_edge
+            at_V = np.any(
+                np.isclose(np.linalg.norm(close_mesh - seam_vertex, axis=-1),
+                           0), axis=1)
+            on_E0 = np.any(
+                np.isclose(np.linalg.norm(close_mesh - E0, axis=-1), 0),
+                axis=1)
+            on_E1 = np.any(
+                np.isclose(np.linalg.norm(close_mesh - E1, axis=-1), 0),
+                axis=1)
+            cand_idx = np.nonzero(at_V & ~(on_E0 & on_E1))[0]
+            if len(cand_idx) > 0:
+                hit = _tri_seam_intersect_3D(
+                    newstartpt, newendpt, close_mesh[cand_idx])
+                if hit is not None:
+                    intersection_n = (*hit[:-1], int(cand_idx[hit[-1]]))
+    if intersection_n is None:
+        return newendpt, []
+    elem = close_mesh[intersection_n[-1]]
+    idx_n = np.argwhere((elem == mesh).all(axis=(1, 2)))[0, 0]
+    intersection_n = (*intersection_n[:-1], idx_n)
+    return _project_and_slide_static(
+        newstartpt, newendpt, intersection_n, mesh, max_meshpt_dist,
+        walls=walls)
+
+
+def _slide_along_fold_3D(vec, x_edge, t_edge, E0, E1, e_hat, Q_norm_u, mesh,
+                         idx, max_meshpt_dist, EPS, walls):
+    '''Slide an agent along a 3D concave fold edge (E0, E1) from x_edge for
+    the remaining step fraction 1 - t_edge.
+
+    vec is the full step displacement endpt - startpt, e_hat is the unit
+    vector from E0 to E1, and Q_norm_u is mesh[idx]'s unit normal toward the
+    agent. Projects the remaining movement (1 - t_edge)*vec onto e_hat. If the
+    slide ends on the edge, backs the endpoint off via _clear_of_mesh_3D. If
+    it reaches the edge endpoint ahead of x_edge, stops there backed off by
+    _clear_of_mesh_3D when the step is nearly exhausted or the faces meeting at
+    that vertex block all motion along vec, and otherwise continues along
+    the remaining free displacement via _continue_after_exit_static.
+    '''
+    v_fold = float(np.dot(vec, e_hat))
+    vec_norm = float(np.linalg.norm(vec))
+    if not 1.0 - t_edge > 0 or abs(v_fold) <= 1e-12*vec_norm:
+        return _clear_of_mesh_3D(x_edge, Q_norm_u, mesh, idx, EPS)
+    if v_fold > 0:
+        fold_u, V_end = e_hat, E1
+    else:
+        fold_u, V_end = -e_hat, E0
+    fold_dist = (1.0 - t_edge)*abs(v_fold)
+    dist_to_end = max(0.0, float(np.dot(V_end - x_edge, fold_u)))
+    if fold_dist <= dist_to_end:
+        fold_end = x_edge + fold_dist*fold_u
+        return _clear_of_mesh_3D(fold_end, Q_norm_u, mesh, idx, EPS)
+    t_end = t_edge + dist_to_end/abs(v_fold)
+    point, contacts = _clear_of_mesh_3D(V_end, Q_norm_u, mesh, idx, EPS)
+    if 1.0 - t_end < 10e-7:
+        return point, contacts
+    normals = np.array([n for _, n in contacts])
+    v_adm = _admissible_velocity(vec, normals, np.zeros_like(normals))
+    if np.linalg.norm(v_adm) <= 1e-12*vec_norm:
+        return point, contacts
+    newendpt = point + (1.0 - t_end)*vec
+    return _continue_after_exit_static(
+        point, newendpt, mesh, max_meshpt_dist, walls,
+        seam_vertex=V_end, seam_edge=(E0, E1))
 
 
 def _project_and_slide_moving(startpt, endpt, intersection, mesh_start,
